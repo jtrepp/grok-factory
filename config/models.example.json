@@ -1,0 +1,23 @@
+{
+  "models": {
+    "included_build": "grok-4.7",
+    "included_spec": "grok-4.7",
+    "frontier_ui": "gpt-6.3-astra",
+    "frontier_review": "gpt-6.3-astra"
+  },
+  "effort": {
+    "S": "low",
+    "M": "medium",
+    "L": "high"
+  },
+  "policy": {
+    "ui_uses_frontier": true,
+    "high_stakes_review_uses_frontier": true,
+    "frontier_needs_approval": true
+  },
+  "notes": [
+    "included_* are coding models covered by your plan, such as grok-4.7 or composer-2.5; use them for specs and builds.",
+    "frontier_* default to gpt-6.3-astra, used only for new UI a human judges and for high-stakes review. Swap in whichever model you prefer.",
+    "Copy this file to config/models.json to change routing without editing the example."
+  ]
+}

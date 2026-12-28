@@ -1,0 +1,14 @@
+id,date,description,amount,category,kind
+t01,2026-03-01,Monthly pay,3000.00,income,income
+t02,2026-03-02,Corner Market,-42.50,groceries,purchase
+t03,2026-03-03,Corner Market refund,10.00,groceries,refund
+t04,2026-03-04,Transfer to savings,-500.00,transfer,transfer
+t05,2026-03-04,Transfer from checking,500.00,transfer,transfer
+t06,2026-03-06,Corner Cafe,-18.00,dining,purchase
+t07,2026-03-09,City Transit,-60.00,transport,purchase
+t08,2026-03-12,Corner Market,-37.25,groceries,purchase
+t09,2026-03-15,Noodle House,-24.75,dining,purchase
+t10,2026-03-20,Bookshop refund,12.00,books,refund
+t11,2026-03-22,Bookshop,-30.00,books,purchase
+t12,2026-02-14,Corner Market,-55.00,groceries,purchase
+t13,2026-02-18,Corner Cafe,-9.50,dining,purchase

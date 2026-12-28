@@ -1,0 +1,10 @@
+{
+  "month": "2026-03",
+  "as_of": "2026-03-15",
+  "budgets": {
+    "groceries": 150.00,
+    "dining": 40.00,
+    "transport": 60.00,
+    "books": 50.00
+  }
+}

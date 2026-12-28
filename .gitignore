@@ -1,0 +1,18 @@
+# factory runtime output
+.factory-runs/
+.factory-worktrees/
+
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# editors and OS
+.DS_Store
+.idea/
+.vscode/
