@@ -85,9 +85,12 @@ src/grok_factory/
   factory.py      plan, verify, run --spec <path> --slice <id> [--dry-run]
   verify.py       hash-locked holdout verifier
   router.py       model routing by task type, size and stakes
+  registry.py     schema-validated model registry and registry CLI
+  ledger.py       local SQLite run ledger and promotion stats
   paths.py        project root discovery
 config/
   models.example.json
+  model_registry.json
 examples/expense-tracker/
   spec.md         two-slice pilot spec
   app.py          baseline app the contract checks run against
@@ -169,6 +172,141 @@ code, or point `GROK_FACTORY_MODELS` at another file.
 ```bash
 python3 -m grok_factory.router --task review --stakes high --json
 ```
+
+## Model Registry & Empirical Run Ledger
+
+Hardcoded model names drift as soon as a new model ships, and a hosted
+database makes a small CLI harder to clone and run. grok-factory splits the
+problem in two:
+
+- **Routing policy is data in git.** `config/model_registry.json` declares
+  every model (tier, capabilities, effort levels, approval flag, prompt
+  guardrails, estimated cost per slice), every lane (`spec`, `build`, `ui`,
+  `high_stakes_review`, `triage`, `local_background`) with a primary,
+  fallback and effort by slice size, and a `promotion_policy`. Changes are
+  reviewed in pull requests like any other code.
+- **Outcomes are data on disk.** A local SQLite ledger
+  (`.grok-factory/runs.db`, gitignored, Python's built-in `sqlite3`) records
+  each holdout run: model, lane, size, effort, pass or fail, scenario counts,
+  retries, duration and estimated cost. `registry stats` turns it into a
+  leaderboard and marks which model and lane pairs meet the promotion policy.
+
+```
+config/model_registry.json ──> validate ──> resolve(lane, size) ──> model + effort + guardrails
+                                                     │
+                          holdout run / verify ──────┴──> .grok-factory/runs.db ──> stats ──> promotion gate
+```
+
+```bash
+python3 -m grok_factory registry validate
+# registry: OK (config/model_registry.json)  5 models, 6 lanes
+
+python3 -m grok_factory registry list
+```
+
+```
+model            tier      capabilities                     effort                 approval  est/slice  guardrails
+---------------  --------  -------------------------------  ---------------------  --------  ---------  ----------
+grok-4.7         included  spec, build, review, ui, triage  low/medium/high        no        $0.00      0
+composer-2.5     included  spec, build, review, triage      low/medium/high        no        $0.00      0
+gpt-6.3-astra    frontier  spec, build, review, ui          low/medium/high/xhigh  yes       $0.45      3
+claude-opus-5.6  frontier  spec, build, review              low/medium/high/xhigh  yes       $0.30      4
+local-fast       local     build, triage                    low/medium             no        $0.00      2
+
+lane                primary        fallback      effort S/M/L      approval
+------------------  -------------  ------------  ----------------  --------
+spec                grok-4.7       composer-2.5  low/medium/high   no
+build               composer-2.5   grok-4.7      low/medium/high   no
+ui                  gpt-6.3-astra  grok-4.7      medium/high/high  yes
+high_stakes_review  gpt-6.3-astra  grok-4.7      high/high/high    yes
+triage              grok-4.7       composer-2.5  low/low/medium    no
+local_background    local-fast     grok-4.7      low/low/medium    no
+```
+
+`validate` exits 1 and names every problem: an unknown tier, a lane whose
+primary or fallback is not registered, a model that lacks the lane's
+capability, an effort level the model does not support, or a frontier model
+that does not require approval.
+
+Frontier models are used only when the caller approves them. Without
+`--allow-frontier`, a frontier lane falls back to an included model that can
+do the work. If no included model can, the route keeps the frontier model and
+reports `approval=required`.
+
+```bash
+python3 -m grok_factory registry resolve --lane ui --size M
+```
+
+```
+model: grok-4.7  tier=included  effort=high  approval=no
+fallback: gpt-6.3-astra
+downgraded from: gpt-6.3-astra (frontier, not approved)
+reason: lane ui primary is gpt-6.3-astra; grok-4.7 replaces frontier model gpt-6.3-astra because frontier use was not approved (pass --allow-frontier to use it)
+guardrails: none
+```
+
+```bash
+python3 -m grok_factory registry resolve --lane ui --size L --allow-frontier
+```
+
+```
+model: gpt-6.3-astra  tier=frontier  effort=high  approval=no
+fallback: grok-4.7
+reason: lane ui primary is gpt-6.3-astra; frontier model approved by caller
+guardrails:
+  - Prefer a small, reviewable diff over a broad rewrite.
+  - For new UI, state each layout and interaction decision explicitly so a human can judge it.
+  - Do not commit, push, merge, or edit holdouts/.
+```
+
+`--prefer-local` picks a local-tier model when one has the lane's capability,
+and lowers the effort if the local model does not support the lane default.
+Add `--json` to `list`, `resolve`, `stats` or `record` for machine-readable output.
+
+### Recording runs
+
+Logging is opt-in, so ordinary checks leave no database behind:
+
+```bash
+# record a verification (holdouts decide pass or fail)
+python3 -m grok_factory verify --suite expense-tracker --ledger --model grok-4.7
+
+# record a real slice run with the model the router chose
+python3 -m grok_factory run --spec examples/expense-tracker/spec.md --slice 1 --ledger
+
+# or enable it for every run and verify with GROK_FACTORY_LEDGER=1
+# record or replay a run by hand
+python3 -m grok_factory registry record --model composer-2.5 --lane build --size M --passed \
+  --scenarios-passed 20 --scenarios-total 20 --retries 0 --duration 41.5
+```
+
+Dry runs never write to the ledger. `--db PATH` or `GROK_FACTORY_LEDGER_DB`
+moves the database.
+
+```bash
+python3 -m grok_factory registry stats
+```
+
+```
+model          lane   runs  holdout pass  avg retries  avg sec  cost/pass  promotion
+-------------  -----  ----  ------------  -----------  -------  ---------  ---------
+grok-4.7       spec   4     100.0%        0.00         18.0     $0.000     not yet
+composer-2.5   build  10    90.0%         0.10         41.5     $0.000     eligible
+gpt-6.3-astra  ui     8     75.0%         0.75         75.0     $0.600     not yet
+
+promotion gate: runs >= 8, holdout pass >= 90.0%, avg retries <= 1.00
+  grok-4.7 / spec: runs 4 < min_runs 8
+  gpt-6.3-astra / ui: holdout pass rate 75.0% < 90.0%
+```
+
+Cost per passing slice divides a model's total estimated cost by its passing
+runs, so failed attempts count against it. An empty ledger prints
+`no runs recorded yet` and exits 0. Promotion stays a human edit to the
+registry; the ledger only shows whether the evidence meets the bar.
+
+`config/models.example.json` still drives `grok_factory.router` for backward
+compatibility. New setups should edit `config/model_registry.json`, or point
+`GROK_FACTORY_REGISTRY` at another file.
 
 ## Quota pacer hook
 

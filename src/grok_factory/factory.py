@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import shlex
 import subprocess
 import sys
@@ -29,6 +30,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from grok_factory import ledger
+from grok_factory import registry as model_registry
 from grok_factory import router as model_router
 from grok_factory import verify as holdouts
 from grok_factory.paths import find_root
@@ -252,7 +255,31 @@ def run_verify(root: Path, suite: str, mode: str, tests: str = "") -> dict[str, 
         res = _run([py, "-m", "pytest", "-q", "-p", "no:cacheprovider", *dirs], cwd=root, env=env)
         steps.append({"step": "pytest TZ=" + tz + " " + " ".join(dirs), "exit": res["exit"],
                       "output": _tail(res["stdout"] + res["stderr"], 3)})
-    return {"ok": all(s["exit"] == 0 for s in steps), "steps": steps}
+    passed, total = ledger.scenario_counts(report)
+    return {"ok": all(s["exit"] == 0 for s in steps), "steps": steps,
+            "holdouts": {"ok": code == 0, "scenarios_passed": passed, "scenarios_total": total}}
+
+
+def record_ledger(root: Path, db: Path | None, **fields: Any) -> dict[str, Any]:
+    """Append one row to the run ledger. A ledger error is reported, never fatal."""
+    path = ledger.db_path(db, root)
+    try:
+        run_id = ledger.record_run(path, **fields)
+        return {"recorded": True, "id": run_id, "db": _rel(path, root)}
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return {"recorded": False, "db": _rel(path, root), "error": type(exc).__name__ + ": " + str(exc)}
+
+
+def lane_for_slice(sl: dict[str, Any]) -> str:
+    return "ui" if sl.get("ui") else "build"
+
+
+def estimated_cost(root: Path, model: str) -> float:
+    try:
+        data, _ = model_registry.load_valid_registry(root=root)
+        return float(data["models"].get(model, {}).get("cost_per_slice_usd_est", 0.0))
+    except (model_registry.RegistryError, TypeError, ValueError):
+        return 0.0
 
 
 # --- run ----------------------------------------------------------------------
@@ -281,7 +308,8 @@ def write_log(log: dict[str, Any], runs_dir: Path) -> Path:
 
 
 def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None = None,
-              runs_dir: Path | None = None) -> tuple[dict[str, Any], int]:
+              runs_dir: Path | None = None, record: bool = False,
+              db: Path | None = None) -> tuple[dict[str, Any], int]:
     root = (root or find_root()).resolve()
     runs_dir = runs_dir or root / ".factory-runs"
     spec = parse_spec(spec_path)
@@ -291,6 +319,7 @@ def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None =
     pacer = pacer_status(root)
     route = route_model(root, sl)
     plan = stage_plan(root, spec, sl, pacer, route)
+    started = time.monotonic()
     log: dict[str, Any] = {"dry_run": dry_run, "slice": sl, "plan": plan, "stages": []}
     log["stages"].append({"stage": "pacer", "result": pacer})
     log["stages"].append({"stage": "route", "result": route})
@@ -331,6 +360,24 @@ def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None =
     log["stages"].append({"stage": "verify", "result": verdict})
     log["next"] = "review the diff in " + str(worktree) + "; human gates: " + "; ".join(plan["human_gates"])
     ok = verdict["ok"] and res["exit"] == 0
+    if ledger.ledger_enabled(record):
+        counts = verdict.get("holdouts") or {}
+        log["ledger"] = record_ledger(
+            root, db,
+            spec_name=Path(spec["path"]).stem,
+            slice_id=sl["id"],
+            lane=lane_for_slice(sl),
+            size=sl["size"],
+            model_id=route["model"],
+            effort=str(route.get("effort", "")),
+            holdout_passed=bool(counts.get("ok")) and res["exit"] == 0,
+            scenarios_passed=int(counts.get("scenarios_passed", 0)),
+            scenarios_total=int(counts.get("scenarios_total", 0)),
+            retries=0,
+            duration_sec=round(time.monotonic() - started, 3),
+            estimated_cost_usd=estimated_cost(root, route["model"]),
+            notes="factory run: " + ("verified" if ok else "verify failed"),
+        )
     return finish("verified" if ok else "verify failed", EXIT_OK if ok else EXIT_FAILED)
 
 
@@ -349,11 +396,40 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("--mode", choices=("contract", "full"), default="contract")
     p_verify.add_argument("--tests", default="", help="test paths for pytest (default: tests/)")
     p_verify.add_argument("--json", action="store_true")
+    p_verify.add_argument("--ledger", action="store_true",
+                          help="record this verification in the run ledger (or set GROK_FACTORY_LEDGER=1)")
+    p_verify.add_argument("--db", type=Path, default=None, help="ledger path (default: .grok-factory/runs.db)")
+    p_verify.add_argument("--model", default="", help="model that produced the code under test (for the ledger)")
+    p_verify.add_argument("--lane", default="build", help="lane to record (default: build)")
+    p_verify.add_argument("--effort", default="", help="effort level to record")
     p_run = sub.add_parser("run", help="run one slice through the factory stages")
     p_run.add_argument("--spec", type=Path, required=True)
     p_run.add_argument("--slice", required=True)
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
+    p_run.add_argument("--ledger", action="store_true",
+                       help="record the verified run in the run ledger (or set GROK_FACTORY_LEDGER=1)")
+    p_run.add_argument("--db", type=Path, default=None, help="ledger path (default: .grok-factory/runs.db)")
+    sub.add_parser("registry", help="model registry and run ledger (validate, list, resolve, stats, record)",
+                   add_help=False)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "registry" in argv and not any(a in ("-h", "--help") for a in argv[:argv.index("registry")]):
+        idx = argv.index("registry")
+        pre = argv[:idx]
+        root_arg = None
+        if len(pre) == 2 and pre[0] == "--root":
+            root_arg = pre[1]
+        elif len(pre) == 1 and pre[0].startswith("--root="):
+            root_arg = pre[0].split("=", 1)[1]
+        elif not pre:
+            pass
+        else:
+            root_arg = False
+        if root_arg is not False:
+            rest = argv[idx + 1:]
+            if root_arg is not None and "--root" not in rest:
+                rest = ["--root", root_arg, *rest]
+            return model_registry.main(rest)
     args = parser.parse_args(argv)
     root = (args.root or find_root()).resolve()
 
@@ -397,12 +473,32 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
 
     if args.command == "verify":
+        started = time.monotonic()
         result = run_verify(root, args.suite, args.mode, args.tests)
+        if ledger.ledger_enabled(args.ledger):
+            counts = result.get("holdouts") or {}
+            result["ledger"] = record_ledger(
+                root, args.db,
+                spec_name=args.suite,
+                lane=args.lane,
+                model_id=args.model or "unspecified",
+                effort=args.effort,
+                holdout_passed=bool(counts.get("ok")),
+                scenarios_passed=int(counts.get("scenarios_passed", 0)),
+                scenarios_total=int(counts.get("scenarios_total", 0)),
+                duration_sec=round(time.monotonic() - started, 3),
+                estimated_cost_usd=estimated_cost(root, args.model) if args.model else 0.0,
+                notes="factory verify --mode " + args.mode,
+            )
         if args.json:
             print(json.dumps(result, indent=2))
         else:
             for step in result["steps"]:
                 print(("PASS " if step["exit"] == 0 else "FAIL ") + step["step"] + " (exit " + str(step["exit"]) + ")")
+            if result.get("ledger"):
+                led = result["ledger"]
+                print(("ledger: recorded run " + str(led["id"]) + " in " + led["db"]) if led["recorded"]
+                      else "ledger: not recorded: " + led["error"])
                 if step["exit"] != 0:
                     print("    " + step["output"].replace("\n", "\n    "))
                 elif step["output"]:
@@ -416,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.spec.is_file():
         print("spec not found: " + str(args.spec), file=sys.stderr)
         return EXIT_USAGE
-    log, code = run_slice(args.spec, args.slice, args.dry_run, root)
+    log, code = run_slice(args.spec, args.slice, args.dry_run, root, record=args.ledger, db=args.db)
     if args.json:
         print(json.dumps(log, indent=2))
     elif log.get("error"):
@@ -426,6 +522,10 @@ def main(argv: list[str] | None = None) -> int:
         for stage in log["stages"]:
             print("  " + stage["stage"] + ": " + str(stage.get("status") or stage.get("exit", "done")))
         print("log: " + log["log_path"])
+        if log.get("ledger"):
+            led = log["ledger"]
+            print(("ledger: recorded run " + str(led["id"]) + " in " + led["db"]) if led["recorded"]
+                  else "ledger: not recorded: " + led["error"])
     return code
 
 

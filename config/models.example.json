@@ -18,6 +18,7 @@
   "notes": [
     "included_* are coding models covered by your plan, such as grok-4.7 or composer-2.5; use them for specs and builds.",
     "frontier_* default to gpt-6.3-astra, used only for new UI a human judges and for high-stakes review. Swap in whichever model you prefer.",
-    "Copy this file to config/models.json to change routing without editing the example."
+    "Copy this file to config/models.json to change routing without editing the example.",
+    "Superseded for new setups by config/model_registry.json (python3 -m grok_factory registry). This slot file stays for the router and existing GROK_FACTORY_MODELS configs."
   ]
 }

@@ -16,3 +16,6 @@ dist/
 .DS_Store
 .idea/
 .vscode/
+
+# local run ledger (SQLite)
+.grok-factory/

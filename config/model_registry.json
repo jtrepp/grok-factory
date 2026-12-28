@@ -1,0 +1,186 @@
+{
+  "version": 1,
+  "description": "Declarative model registry for grok-factory. Edit this file in git; validate with: python3 -m grok_factory registry validate",
+  "models": {
+    "grok-4.7": {
+      "tier": "included",
+      "provider": "xai",
+      "capabilities": [
+        "spec",
+        "build",
+        "review",
+        "ui",
+        "triage"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "requires_approval": false,
+      "guardrails": [],
+      "cost_per_slice_usd_est": 0,
+      "notes": "Included flagship. Default for spec drafting and routine review."
+    },
+    "composer-2.5": {
+      "tier": "included",
+      "provider": "included-coding",
+      "capabilities": [
+        "spec",
+        "build",
+        "review",
+        "triage"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "requires_approval": false,
+      "guardrails": [],
+      "cost_per_slice_usd_est": 0,
+      "notes": "Included coding model tuned for fast everyday builds."
+    },
+    "gpt-6.3-astra": {
+      "tier": "frontier",
+      "provider": "openai",
+      "capabilities": [
+        "spec",
+        "build",
+        "review",
+        "ui"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "requires_approval": true,
+      "guardrails": [
+        "Prefer a small, reviewable diff over a broad rewrite.",
+        "For new UI, state each layout and interaction decision explicitly so a human can judge it.",
+        "Do not commit, push, merge, or edit holdouts/."
+      ],
+      "cost_per_slice_usd_est": 0.45,
+      "notes": "Frontier model for new UI a human will judge and for high-stakes review."
+    },
+    "claude-opus-5.6": {
+      "tier": "frontier",
+      "provider": "anthropic",
+      "capabilities": [
+        "spec",
+        "build",
+        "review"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "requires_approval": true,
+      "guardrails": [
+        "Do only the requested slice. If you notice other work worth doing, list it at the end and leave it alone.",
+        "Default to medium effort; use high only for hard slices and never raise effort on your own.",
+        "Run targeted tests once and the full suite once at the end. Do not re-run passing tests.",
+        "Do not commit, push, merge, or edit holdouts/."
+      ],
+      "cost_per_slice_usd_est": 0.3,
+      "notes": "Frontier reviewer from a different model family than the included builders."
+    },
+    "local-fast": {
+      "tier": "local",
+      "provider": "ollama",
+      "capabilities": [
+        "build",
+        "triage"
+      ],
+      "effort_levels": [
+        "low",
+        "medium"
+      ],
+      "requires_approval": false,
+      "guardrails": [
+        "Keep the change small and mechanical.",
+        "If the slice needs design judgment or touches more than a few files, stop and hand it back."
+      ],
+      "cost_per_slice_usd_est": 0,
+      "notes": "Placeholder for a local model served by Ollama or a similar runtime. Replace the id with your local model name."
+    }
+  },
+  "lanes": {
+    "spec": {
+      "primary": "grok-4.7",
+      "fallback": "composer-2.5",
+      "capability": "spec",
+      "default_effort_by_size": {
+        "S": "low",
+        "M": "medium",
+        "L": "high"
+      },
+      "requires_approval": false
+    },
+    "build": {
+      "primary": "composer-2.5",
+      "fallback": "grok-4.7",
+      "capability": "build",
+      "default_effort_by_size": {
+        "S": "low",
+        "M": "medium",
+        "L": "high"
+      },
+      "requires_approval": false
+    },
+    "ui": {
+      "primary": "gpt-6.3-astra",
+      "fallback": "grok-4.7",
+      "capability": "ui",
+      "default_effort_by_size": {
+        "S": "medium",
+        "M": "high",
+        "L": "high"
+      },
+      "requires_approval": true
+    },
+    "high_stakes_review": {
+      "primary": "gpt-6.3-astra",
+      "fallback": "grok-4.7",
+      "capability": "review",
+      "default_effort_by_size": {
+        "S": "high",
+        "M": "high",
+        "L": "high"
+      },
+      "requires_approval": true
+    },
+    "triage": {
+      "primary": "grok-4.7",
+      "fallback": "composer-2.5",
+      "capability": "triage",
+      "default_effort_by_size": {
+        "S": "low",
+        "M": "low",
+        "L": "medium"
+      },
+      "requires_approval": false
+    },
+    "local_background": {
+      "primary": "local-fast",
+      "fallback": "grok-4.7",
+      "capability": "build",
+      "default_effort_by_size": {
+        "S": "low",
+        "M": "low",
+        "L": "medium"
+      },
+      "requires_approval": false
+    }
+  },
+  "promotion_policy": {
+    "min_runs": 8,
+    "min_holdout_pass_rate": 0.9,
+    "max_avg_retries": 1,
+    "note": "A model is promotion-eligible for a lane only after enough ledger runs meet every threshold. Promotion is a human edit to this file."
+  }
+}
