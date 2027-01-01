@@ -40,9 +40,16 @@ def test_shipped_registry_is_valid_and_covers_tiers_and_lanes():
     assert registry.validate_registry(data) == []
     tiers = {m["tier"] for m in data["models"].values()}
     assert tiers == {"included", "frontier", "local"}
-    assert {"grok-4.7", "grok-5-beta", "composer-2.5", "gpt-6.3-astra", "claude-opus-5.6", "local-fast"} <= set(
-        data["models"]
-    )
+    assert {
+        "grok-4.7",
+        "grok-4.6",
+        "grok-4.5",
+        "grok-5-beta",
+        "composer-2.5",
+        "gpt-6.3-astra",
+        "claude-opus-5.6",
+        "local-fast",
+    } <= set(data["models"])
     assert set(data["lanes"]) == {"spec", "build", "ui", "high_stakes_review", "triage", "local_background"}
     for mid, m in data["models"].items():
         if m["tier"] == "frontier":

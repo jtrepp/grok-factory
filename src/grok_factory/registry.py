@@ -500,37 +500,45 @@ def _num(value: float | None, digits: int = 2) -> str:
     return "-" if value is None else format(value, "." + str(digits) + "f")
 
 
-def holdout_runs_by_task_type(
-    registry_data: dict[str, Any],
-    db_path: Path,
-) -> dict[str, int]:
-    """Map holdout ledger runs (by lane) onto workflow benchmark task_type labels."""
+def real_run_policy_slices(registry_data: dict[str, Any]) -> tuple[dict[str, str], tuple[str, ...]]:
     wf = registry_data.get("workflow_benchmark")
-    lane_map = {}
-    if isinstance(wf, dict) and isinstance(wf.get("holdout_lane_for_task_type"), dict):
-        lane_map = {str(k): str(v) for k, v in wf["holdout_lane_for_task_type"].items()}
-    by_lane: dict[str, int] = {}
-    for row in ledger.model_stats(db_path, None):
-        lane = str(row.get("lane") or "")
-        by_lane[lane] = by_lane.get(lane, 0) + int(row.get("runs") or 0)
-    out: dict[str, int] = {}
-    for task_type, lane in lane_map.items():
-        out[task_type] = by_lane.get(lane, 0)
-    return out
+    lane_map: dict[str, str] = {}
+    prefixes: tuple[str, ...] = tuple(ledger.BENCHMARK_SLICE_PREFIXES_DEFAULT)
+    if isinstance(wf, dict):
+        if isinstance(wf.get("holdout_lane_for_task_type"), dict):
+            lane_map = {str(k): str(v) for k, v in wf["holdout_lane_for_task_type"].items()}
+        raw = wf.get("real_run_slice_exclude_prefixes")
+        if isinstance(raw, list) and all(isinstance(x, str) for x in raw):
+            prefixes = tuple(raw)
+    return lane_map, prefixes
+
+
+def real_factory_runs_by_task_type(registry_data: dict[str, Any], db_path: Path) -> dict[str, int]:
+    """Real factory holdout runs in runs.db, grouped by benchmark task_type (see workflow_benchmark note)."""
+    lane_map, prefixes = real_run_policy_slices(registry_data)
+    if not lane_map:
+        return {}
+    return ledger.real_factory_runs_by_task_type(
+        db_path,
+        lane_for_task_type=lane_map,
+        exclude_slice_prefixes=prefixes,
+    )
 
 
 def benchmark_override_status(
     registry_data: dict[str, Any],
     samples_by_task_type: dict[str, int],
 ) -> dict[str, Any]:
-    """Whether real-run data overrides benchmarks per task_type (workflow_benchmark policy)."""
+    """Whether real factory holdout runs override benchmark_results per task_type."""
     wf = registry_data.get("workflow_benchmark")
     if not isinstance(wf, dict):
         return {"threshold": 10, "overrides": {}, "active": False}
     thresh = wf.get("real_run_override_min_samples_per_task_type", 10)
     if not isinstance(thresh, int) or thresh < 1:
         thresh = 10
-    overrides = {tt: int(samples_by_task_type.get(tt, 0)) >= thresh for tt in samples_by_task_type}
+    lane_map, _ = real_run_policy_slices(registry_data)
+    task_types = sorted(set(lane_map) | set(samples_by_task_type))
+    overrides = {tt: int(samples_by_task_type.get(tt, 0)) >= thresh for tt in task_types}
     return {
         "threshold": thresh,
         "samples_by_task_type": dict(samples_by_task_type),
@@ -547,13 +555,14 @@ def _cmd_benchmark_summary(args: argparse.Namespace, root: Path) -> int:
         print(str(exc), file=sys.stderr)
         return EXIT_FAILED
     bench_samples = ledger.benchmark_samples_by_task_type(db)
-    holdout_by_type = holdout_runs_by_task_type(data, db)
-    status = benchmark_override_status(data, holdout_by_type)
+    real_by_type = real_factory_runs_by_task_type(data, db)
+    status = benchmark_override_status(data, real_by_type)
     bench_rows = ledger.benchmark_summary_by_model(db)
     payload = {
         "db": str(db),
         "benchmark_summaries": bench_rows,
         "benchmark_passing_samples_by_task_type": bench_samples,
+        "real_factory_runs_by_task_type": real_by_type,
         "real_run_override": status,
         "workflow_benchmark": data.get("workflow_benchmark"),
     }
@@ -570,11 +579,14 @@ def _cmd_benchmark_summary(args: argparse.Namespace, root: Path) -> int:
     print(
         "real-run override threshold: "
         + str(status["threshold"])
-        + " passing holdout runs per task_type (lane proxy)"
+        + " factory holdout rows in runs.db per task_type (excludes grok5-accept / workflow-benchmark slices)"
     )
-    for tt, on in sorted(status.get("overrides", {}).items()):
-        mark = "OVERRIDE" if on else "benchmark"
-        print(f"  {tt or '(empty)'}: {mark} (n={status['samples_by_task_type'].get(tt, 0)})")
+    for tt in sorted(set(status.get("samples_by_task_type", {})) | set(bench_samples)):
+        real_n = status["samples_by_task_type"].get(tt, 0)
+        bench_n = bench_samples.get(tt, 0)
+        on = status.get("overrides", {}).get(tt, False)
+        mark = "use real-run stats" if on else "use benchmark_results"
+        print(f"  {tt or '(empty)'}: {mark} (real factory n={real_n}, benchmark pass n={bench_n})")
     return EXIT_OK
 
 

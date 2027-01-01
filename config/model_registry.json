@@ -22,6 +22,46 @@
       "cost_per_slice_usd_est": 0,
       "notes": "Included flagship. Default for spec drafting and routine review."
     },
+    "grok-4.6": {
+      "tier": "included",
+      "provider": "xai",
+      "capabilities": [
+        "spec",
+        "build",
+        "review",
+        "ui",
+        "triage"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "requires_approval": false,
+      "guardrails": [],
+      "cost_per_slice_usd_est": 0,
+      "notes": "Included Grok 4.6 (weekly pool). Supports --effort like grok-4.7."
+    },
+    "grok-4.5": {
+      "tier": "included",
+      "provider": "xai",
+      "capabilities": [
+        "spec",
+        "build",
+        "review",
+        "ui",
+        "triage"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "requires_approval": false,
+      "guardrails": [],
+      "cost_per_slice_usd_est": 0,
+      "notes": "Included Grok 4.5 (weekly pool). Supports --effort like grok-4.7."
+    },
     "grok-5-beta": {
       "tier": "included",
       "provider": "xai",
@@ -228,6 +268,10 @@
       "docs": "spec",
       "ui": "ui"
     },
-    "note": "Once real factory holdout runs reach real_run_override_min_samples_per_task_type per task_type (counted via holdout_lane_for_task_type), measured pass rates override public benchmark scores for registry steering. Threshold 10 balances stability (variance on small N) with timely refresh."
+    "real_run_slice_exclude_prefixes": [
+      "grok5-accept-",
+      "workflow-benchmark-"
+    ],
+    "note": "Registry steering: workflow-benchmark scores live in benchmark_results until real factory holdout rows in runs (slice_id not under real_run_slice_exclude_prefixes) reach real_run_override_min_samples_per_task_type per benchmark task_type. Task types are derived from run lane: lanes build-infra/docs/ui count directly; standard lanes build/spec/ui map through holdout_lane_for_task_type. Threshold 10 balances variance vs freshness."
   }
 }

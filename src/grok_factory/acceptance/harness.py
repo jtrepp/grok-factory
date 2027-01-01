@@ -32,6 +32,8 @@ from grok_factory.acceptance.benchmark import (
     load_benchmark_policy,
     model_is_paid,
     plan_lines,
+    resolve_benchmark_models,
+    resolve_run_cost_usd,
     validate_tasks_table,
 )
 from grok_factory.acceptance.scoring import (
@@ -882,12 +884,26 @@ def execute_workflow_benchmark(
         return EXIT_FAILED
 
     policy = load_benchmark_policy(reg_data)
-    model_list = list(models or included_models(policy))
-    efforts = {mid: effort_for_model(reg_data, mid, policy) for mid in model_list}
 
     def log(msg: str) -> None:
         if not quiet:
             print(msg)
+
+    if models is not None:
+        model_list = list(models)
+        resolve_err = None
+    else:
+        model_list, resolve_err = resolve_benchmark_models(
+            reg_data, policy, allow_paid=allow_paid, new_candidate=new_candidate,
+        )
+    if resolve_err:
+        log(resolve_err)
+        return EXIT_USAGE
+    if not model_list:
+        log("no models selected for benchmark")
+        return EXIT_USAGE
+
+    efforts = {mid: effort_for_model(reg_data, mid, policy) for mid in model_list}
 
     db = db_path or (factory_root / ".grok-factory" / "runs.db")
     registry_dir = results_dir / "scratch-registries"
@@ -895,9 +911,6 @@ def execute_workflow_benchmark(
     task_ids = [t.id for t in tasks]
 
     for mid in model_list:
-        if model_is_paid(reg_data, mid) and not allow_paid:
-            log(f"refusing paid model {mid} (pass --allow-paid to benchmark frontier/paid candidates)")
-            return EXIT_USAGE
         cd = cooldown_days(policy)
         if msg := cooldown_blocks_rerun(
             db, mid, force=force, new_candidate=new_candidate, days=cd,
@@ -925,7 +938,10 @@ def execute_workflow_benchmark(
             plan_buf.append(msg)
             log(msg)
 
-        log_plan(f"workflow benchmark plan: {len(model_list)} models × {len(task_ids)} tasks")
+        if new_candidate:
+            log_plan(f"workflow benchmark plan (candidate only): {new_candidate}")
+        else:
+            log_plan(f"workflow benchmark plan: {len(model_list)} models × {len(task_ids)} tasks")
         log_plan(f"pinned effort: {policy.get('pinned_effort', 'high')} (composer has no effort flag)")
         log_plan("grok CLI: no --temperature flag (only effort/permission/model flags are pinned)")
         for line in plan_lines(
@@ -1018,9 +1034,9 @@ def execute_workflow_benchmark(
         if before is not None and after is not None:
             usage_delta = after - before
         cost_usd = 0.0
-        if allow_paid and model_is_paid(reg_data, run.model):
-            est = float(reg_data.get("models", {}).get(run.model, {}).get("cost_per_slice_usd_est", 0.0))
-            cost_usd = est
+        cost_source = "included"
+        if model_is_paid(reg_data, run.model):
+            cost_usd, cost_source = resolve_run_cost_usd(reg_data, run.model, session_id)
 
         run_ledger.record_benchmark_result(
             db,
@@ -1038,7 +1054,7 @@ def execute_workflow_benchmark(
             usage_before_pct=before,
             usage_after_pct=after,
             cost_usd=cost_usd,
-            notes=("build_ok=" + str(build_ok)),
+            notes="build_ok=" + str(build_ok) + "; cost_source=" + cost_source,
         )
         planner.mark_complete(run, final_pass)
         cleanup_replay_worktree(task.repo, wt, branch)

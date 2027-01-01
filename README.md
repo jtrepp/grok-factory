@@ -434,7 +434,11 @@ acceptance pytest commands.
 ## Workflow benchmark (registry steering)
 
 Deterministic replay benchmark on **grok_development** tasks (hidden tests overlaid
-from the merge commit, plus **ruff** `F821` on changed production Python, same as CI).
+from the merge commit, plus **ruff** `F821` on changed production Python — the same
+undefined-name check grok_development CI uses; there is no repo-wide type checker in
+CI). A task may set `typecheck_cmd`; when non-empty it runs during grading. Tasks
+pass only when hidden tests, ruff, and any configured typecheck all pass.
+
 One harness: `scripts/grok5_acceptance.py` with `--workflow-benchmark`. Grok 5
 acceptance without that flag is unchanged.
 
@@ -455,7 +459,7 @@ python3 scripts/grok5_acceptance.py --benchmark-table --benchmark-db .grok-facto
 # Included pool run (weekly meter; refuses paid models)
 python3 scripts/grok5_acceptance.py --workflow-benchmark --force
 
-# Paid frontier candidate later (<$3/model cap; prepaid credit)
+# Paid frontier candidate later (<$3/model cap; prepaid credit; that model only)
 python3 scripts/grok5_acceptance.py --workflow-benchmark --allow-paid \
   --new-candidate gpt-6.3-astra --force
 ```
@@ -463,8 +467,11 @@ python3 scripts/grok5_acceptance.py --workflow-benchmark --allow-paid \
 Rows live in **`benchmark_results`** beside `runs` in `.grok-factory/runs.db`
 (schema v4). They are not counted as factory slice builds. Override rule:
 `python3 -m grok_factory registry benchmark-summary` — real holdout runs override
-benchmark scores per task type once **n ≥ 10** (see `workflow_benchmark` in
-`config/model_registry.json`).
+**real factory holdout runs** in `runs` (excluding `grok5-accept-*` and
+`workflow-benchmark-*` slices) reach **n ≥ 10 per benchmark task type** — then
+measured real-run stats override `benchmark_results` for registry steering (see
+`workflow_benchmark` in `config/model_registry.json`). `registry benchmark-summary`
+shows both counts.
 
 ## Exit codes
 

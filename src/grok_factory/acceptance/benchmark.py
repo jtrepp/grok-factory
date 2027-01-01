@@ -43,6 +43,31 @@ def load_benchmark_policy(registry: dict[str, Any]) -> dict[str, Any]:
     return wf
 
 
+def resolve_benchmark_models(
+    registry: dict[str, Any],
+    policy: dict[str, Any],
+    *,
+    allow_paid: bool,
+    new_candidate: str | None,
+) -> tuple[list[str], str | None]:
+    """Models to benchmark. --new-candidate restricts to that single model."""
+    models = registry.get("models") if isinstance(registry.get("models"), dict) else {}
+    if new_candidate:
+        if new_candidate not in models:
+            return [], f"unknown model: {new_candidate}"
+        paid = model_is_paid(registry, new_candidate)
+        if paid and not allow_paid:
+            return [], f"refusing paid model {new_candidate} (pass --allow-paid)"
+        return [new_candidate], None
+    out = list(included_models(policy))
+    for mid in out:
+        if mid not in models:
+            return [], f"unknown model: {mid}"
+        if model_is_paid(registry, mid) and not allow_paid:
+            return [], f"refusing paid model {mid} (pass --allow-paid)"
+    return out, None
+
+
 def included_models(policy: dict[str, Any]) -> tuple[str, ...]:
     raw = policy.get("included_models")
     if isinstance(raw, list) and all(isinstance(x, str) for x in raw):
@@ -240,6 +265,22 @@ def format_results_table(rows: list[dict[str, Any]]) -> str:
             )
         )
     return "\n".join(lines) + "\n"
+
+
+def resolve_run_cost_usd(
+    registry: dict[str, Any],
+    model_id: str,
+    session_id: str | None,
+) -> tuple[float, str]:
+    """Paid benchmark row cost: credit-spend.jsonl when present, else registry estimate."""
+    from grok_factory.acceptance.scoring import credit_spend_usd_for_session
+
+    if session_id:
+        spend, src = credit_spend_usd_for_session(session_id)
+        if spend is not None:
+            return spend, src
+    est = float(registry.get("models", {}).get(model_id, {}).get("cost_per_slice_usd_est", 0.0))
+    return est, "registry_estimate"
 
 
 def real_run_override_active(

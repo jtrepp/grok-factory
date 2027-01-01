@@ -633,8 +633,52 @@ def benchmark_summary_by_model(path: Path) -> list[dict[str, Any]]:
     return summaries
 
 
+BENCHMARK_SLICE_PREFIXES_DEFAULT = ("grok5-accept-", "workflow-benchmark-")
+
+
+def _task_type_for_run_lane(
+    lane: str,
+    lane_for_task_type: dict[str, str],
+) -> str | None:
+    """Map a factory run lane onto a workflow benchmark task_type label."""
+    if lane in lane_for_task_type:
+        return lane
+    for task_type, factory_lane in lane_for_task_type.items():
+        if lane == factory_lane:
+            return task_type
+    return None
+
+
+def real_factory_runs_by_task_type(
+    path: Path,
+    *,
+    lane_for_task_type: dict[str, str],
+    exclude_slice_prefixes: tuple[str, ...] | list[str] = BENCHMARK_SLICE_PREFIXES_DEFAULT,
+) -> dict[str, int]:
+    """Count real factory holdout rows in runs (not acceptance/benchmark slices) per task_type."""
+    path = Path(path)
+    if str(path) != ":memory:" and not path.is_file():
+        return {tt: 0 for tt in lane_for_task_type}
+    prefixes = tuple(exclude_slice_prefixes)
+    counts: dict[str, int] = {str(tt): 0 for tt in lane_for_task_type}
+    with closing(connect(path)) as conn:
+        rows = conn.execute(
+            "SELECT lane, slice_id, status FROM runs WHERE status IS NULL OR status != ?",
+            (RUN_STATUS_RUNNING,),
+        ).fetchall()
+    for row in rows:
+        slice_id = str(row["slice_id"] or "")
+        if prefixes and any(slice_id.startswith(p) for p in prefixes):
+            continue
+        lane = str(row["lane"] or "")
+        tt = _task_type_for_run_lane(lane, lane_for_task_type)
+        if tt and tt in counts:
+            counts[tt] += 1
+    return counts
+
+
 def benchmark_samples_by_task_type(path: Path) -> dict[str, int]:
-    """Count passing benchmark rows per task_type (for override gate)."""
+    """Count passing workflow-benchmark rows per task_type (public benchmark data)."""
     path = Path(path)
     out: dict[str, int] = {}
     with closing(connect(path)) as conn:

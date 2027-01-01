@@ -357,6 +357,22 @@ def verify_scoring_in_worktree(task: AcceptanceTask, worktrees_parent: Path) -> 
     return report
 
 
+def _usage_fields_from_blob(blob: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    snake = (
+        ("input_tokens", "inputTokens"),
+        ("output_tokens", "outputTokens"),
+        ("reasoning_tokens", "reasoningTokens"),
+        ("total_tokens", "totalTokens"),
+    )
+    for sk, ck in snake:
+        if sk in blob and blob[sk] is not None:
+            out[sk] = blob[sk]
+        elif ck in blob and blob[ck] is not None:
+            out[sk] = blob[ck]
+    return out
+
+
 def parse_usage_json(session_dir: Path) -> dict[str, Any]:
     usage_file = session_dir / "usage.json"
     if not usage_file.is_file():
@@ -367,11 +383,53 @@ def parse_usage_json(session_dir: Path) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         return {}
-    out: dict[str, Any] = {}
-    for key in ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
-        if key in data:
-            out[key] = data[key]
-    return out
+    session_blob = data.get("session")
+    if isinstance(session_blob, dict):
+        out = _usage_fields_from_blob(session_blob)
+        if out:
+            return out
+    return _usage_fields_from_blob(data)
+
+
+CREDIT_SPEND_LOG = Path.home() / ".grok" / "usage" / "credit-spend.jsonl"
+
+
+def credit_spend_usd_for_session(
+    session_id: str,
+    log_path: Path | None = None,
+) -> tuple[float | None, str]:
+    """Return (cost_usd, source) from credit-spend.jsonl when a row matches session_id."""
+    if not session_id:
+        return None, "none"
+    path = log_path or CREDIT_SPEND_LOG
+    if not path.is_file():
+        return None, "none"
+    best_ts = ""
+    best_cost: float | None = None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None, "none"
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("session_id") or "") != session_id:
+            continue
+        ts = str(row.get("ts") or "")
+        cost = row.get("cost_usd")
+        if isinstance(cost, (int, float)) and ts >= best_ts:
+            best_ts = ts
+            best_cost = float(cost)
+    if best_cost is not None:
+        return best_cost, "credit-spend.jsonl"
+    return None, "none"
 
 
 def find_newest_session(sessions_root: Path, *, cwd: Path, model: str) -> str | None:

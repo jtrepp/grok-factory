@@ -198,9 +198,92 @@ def test_registry_benchmark_summary_cli(tmp_path):
     assert proc.returncode == 0
 
 
-def test_holdout_override_mapping(tmp_path):
+def test_real_factory_runs_by_task_type(tmp_path):
     data = json.loads((ROOT / "config" / "model_registry.json").read_text())
     db = tmp_path / "runs.db"
-    ledger.record_run(db, model_id="grok-4.7", holdout_passed=True, lane="build")
-    counts = registry.holdout_runs_by_task_type(data, db)
-    assert counts.get("build-infra", 0) >= 1
+    ledger.record_run(
+        db,
+        model_id="grok-4.7",
+        holdout_passed=True,
+        lane="build",
+        slice_id="factory-slice-1",
+    )
+    ledger.record_run(
+        db,
+        model_id="grok-4.7",
+        holdout_passed=True,
+        lane="build-infra",
+        slice_id="workflow-benchmark-gd1700-grok-4-7-high-a1",
+    )
+    counts = registry.real_factory_runs_by_task_type(data, db)
+    assert counts.get("build-infra", 0) == 1
+
+
+def test_resolve_benchmark_models_paid_candidate_only():
+    data = json.loads((ROOT / "config" / "model_registry.json").read_text())
+    policy = data["workflow_benchmark"]
+    models, err = benchmark.resolve_benchmark_models(
+        data, policy, allow_paid=True, new_candidate="gpt-6.3-astra",
+    )
+    assert err is None
+    assert models == ["gpt-6.3-astra"]
+    _, err2 = benchmark.resolve_benchmark_models(
+        data, policy, allow_paid=False, new_candidate="gpt-6.3-astra",
+    )
+    assert err2 and "allow-paid" in err2
+
+
+def test_parse_usage_json_nested_session(tmp_path):
+    session = Path(
+        "/Users/jtrepp/.grok/agent-host/sessions/9eb642f6-5e8f-40c9-a379-7a06831d0eda"
+    )
+    if session.is_dir():
+        out = scoring.parse_usage_json(session)
+    else:
+        stub = tmp_path / "sess"
+        stub.mkdir()
+        (stub / "usage.json").write_text(
+            json.dumps({
+                "session": {
+                    "inputTokens": 100,
+                    "outputTokens": 20,
+                    "reasoningTokens": 5,
+                    "totalTokens": 125,
+                }
+            }),
+            encoding="utf-8",
+        )
+        out = scoring.parse_usage_json(stub)
+    assert out.get("total_tokens", 0) > 0
+    assert out.get("input_tokens", 0) > 0
+
+
+def test_scratch_registry_included_models(tmp_path):
+    from grok_factory.acceptance.registry_scratch import build_scratch_registry
+
+    for model_id in ("grok-4.7", "grok-4.6", "grok-4.5", "composer-2.5"):
+        dest = tmp_path / f"{model_id}.json"
+        build_scratch_registry(ROOT, lane="build-infra", model_id=model_id, dest=dest)
+        assert dest.is_file()
+
+
+def test_paid_dry_run_plans_single_model(tmp_path):
+    proc = _cli(
+        "--workflow-benchmark",
+        "--dry-run",
+        "--allow-paid",
+        "--new-candidate",
+        "gpt-6.3-astra",
+        "--force",
+        "--root",
+        str(ROOT),
+        "--results-dir",
+        str(tmp_path / "res"),
+    )
+    assert proc.returncode == 0
+    combined = proc.stdout + proc.stderr
+    assert "candidate only" in combined
+    assert "gpt-6.3-astra" in combined
+    assert combined.count("attempt=1") == len(BENCHMARK_TASKS)
+    assert "model=grok-4.7" not in combined
+    assert "model=composer-2.5" not in combined
