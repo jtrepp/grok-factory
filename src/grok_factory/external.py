@@ -18,7 +18,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from grok_factory import ledger
 from grok_factory import registry as model_registry
@@ -57,13 +57,141 @@ def _run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None, timeout: 
         return {"cmd": cmd, "exit": 127, "stdout": "", "stderr": type(exc).__name__ + ": " + str(exc)}
 
 
+RunCmd = Callable[[list[str], Path, dict[str, str] | None, int], dict[str, Any]]
+
+
+def effort_passed_to_grok(grok_cmd: list[str]) -> str:
+    try:
+        idx = grok_cmd.index("--effort")
+    except ValueError:
+        return ""
+    return grok_cmd[idx + 1] if idx + 1 < len(grok_cmd) else ""
+
+
+def _terminate_subprocess(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, ProcessLookupError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+def _run_cancellable(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout: int = 1800,
+    *,
+    active: list[subprocess.Popen[str] | None],
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        active[0] = proc
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                out, err = proc.communicate()
+                return {"cmd": cmd, "exit": rc, "stdout": out or "", "stderr": err or ""}
+            if time.monotonic() >= deadline:
+                _terminate_subprocess(proc)
+                return {"cmd": cmd, "exit": 127, "stdout": "", "stderr": "TimeoutExpired: command timed out"}
+            time.sleep(0.05)
+    except OSError as exc:
+        if proc is not None and proc.poll() is None:
+            _terminate_subprocess(proc)
+        return {"cmd": cmd, "exit": 127, "stdout": "", "stderr": type(exc).__name__ + ": " + str(exc)}
+    finally:
+        active[0] = None
+
+
+class _ExternalSigtermGuard:
+    """Kill the active child on SIGTERM, fail the ledger row, and exit the runner."""
+
+    def __init__(self, session: ledger.RunSession, base_notes: str) -> None:
+        self.session = session
+        self.base_notes = base_notes
+        self.aborted: list[str] = []
+        self.finalized = False
+        self._active: list[subprocess.Popen[str] | None] = [None]
+        self._prev_sigterm = signal.SIG_DFL
+
+    def install(self) -> None:
+        self._prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, self._on_sigterm)
+
+    def restore(self) -> None:
+        signal.signal(signal.SIGTERM, self._prev_sigterm)
+
+    def run(
+        self,
+        cmd: list[str],
+        cwd: Path,
+        env: dict[str, str] | None = None,
+        timeout: int = 1800,
+    ) -> dict[str, Any]:
+        return _run_cancellable(cmd, cwd, env, timeout, active=self._active)
+
+    def kill_child(self) -> None:
+        proc = self._active[0]
+        if proc is not None:
+            _terminate_subprocess(proc)
+
+    def fail_ledger(self, reason: str, **extra: Any) -> None:
+        if self.finalized or self.session.run_id is None:
+            return
+        self.finalized = True
+        ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        notes = self.base_notes + "; " + reason
+        self.session.finish(
+            status=ledger.RUN_STATUS_FAILED,
+            holdout_passed=False,
+            notes=notes,
+            ended_at_utc=ended,
+            recorded_at_utc=ended,
+            duration_sec=float(extra.get("duration_sec", 0.0)),
+            builder_sec=float(extra.get("builder_sec", 0.0)),
+            usage_after_pct=extra.get("usage_after_pct"),
+            tests_after=extra.get("tests_after", ""),
+        )
+
+    def exit_on_signal(self, reason: str) -> None:
+        self.kill_child()
+        self.fail_ledger(reason)
+        self.restore()
+        os._exit(128 + signal.SIGTERM)
+
+    def _on_sigterm(self, signum: int, frame: Any) -> None:
+        self.aborted.append("SIGTERM")
+        self.exit_on_signal("SIGTERM")
+
+
 def _tail(text: str, lines: int = 15) -> str:
     return "\n".join(text.strip().splitlines()[-lines:])
 
 
-def read_grok_usage() -> float | None:
+def read_grok_usage(run_cmd: RunCmd | None = None) -> float | None:
     """Weekly meter usedPercent from ``grok usage --json``. None if unreadable."""
-    res = _run(["grok", "usage", "--json"], cwd=Path.cwd(), timeout=60)
+    runner = run_cmd or (lambda cmd, cwd, env, timeout: _run(cmd, cwd=cwd, env=env, timeout=timeout))
+    res = runner(["grok", "usage", "--json"], Path.cwd(), None, 60)
     if res["exit"] != 0:
         return None
     text = (res["stdout"] or "").strip()
@@ -174,12 +302,13 @@ def can_run_test_command(test_cmd: str, cwd: Path) -> bool:
     return bool(shutil.which(exe) or Path(exe).is_file())
 
 
-def run_test_command(test_cmd: str, cwd: Path) -> tuple[bool, int, str]:
+def run_test_command(test_cmd: str, cwd: Path, run_cmd: RunCmd | None = None) -> tuple[bool, int, str]:
     """Run tests. Returns (ran, exit_code, summary). summary is 'unknown' when not run."""
     if not can_run_test_command(test_cmd, cwd):
         return False, 0, UNKNOWN_TESTS
     parts = shlex.split(test_cmd)
-    res = _run(parts, cwd=cwd, timeout=3600)
+    runner = run_cmd or (lambda cmd, cwd, env, timeout: _run(cmd, cwd=cwd, env=env, timeout=timeout))
+    res = runner(parts, cwd, None, 3600)
     combined = (res["stdout"] or "") + (res["stderr"] or "")
     summary = parse_test_summary(combined) or UNKNOWN_TESTS
     return True, res["exit"], summary
@@ -466,11 +595,6 @@ def run_external_repo(
         out["status"] = "refused"
         return out, code
 
-    usage_before = read_grok_usage()
-    tests_before = ""
-    if detected:
-        _ran, _exit, tests_before = run_test_command(detected, repo)
-
     session = ledger.RunSession(ledger_path)
     ledger_start: dict[str, Any] = {
         "spec_name": name,
@@ -479,9 +603,7 @@ def run_external_repo(
         "lane": lane,
         "size": size,
         "model_id": route["model"],
-        "effort": route.get("effort") or "",
-        "usage_before_pct": usage_before,
-        "tests_before": tests_before,
+        "effort": effort_passed_to_grok(grok_cmd),
         "estimated_cost_usd": float(route.get("cost_per_slice_usd_est", 0.0)),
         "notes": "external repo run on branch " + branch,
         "started_at_utc": started_wall,
@@ -497,40 +619,60 @@ def run_external_repo(
         ledger_out.setdefault("recorded", False)
         ledger_out["error"] = session.start_error
 
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    aborted: list[str] = []
-
-    def _on_sigterm(signum: int, frame: Any) -> None:
-        aborted.append("SIGTERM")
-
-    signal.signal(signal.SIGTERM, _on_sigterm)
+    guard = _ExternalSigtermGuard(session, ledger_start["notes"])
+    guard.install()
+    usage_before: float | None = None
+    tests_before = ""
     build: dict[str, Any] = {"exit": 0, "stdout": "", "stderr": ""}
     builder_sec = 0.0
     interrupted = False
-    t0 = time.monotonic()
-    try:
-        build = _run(grok_cmd, cwd=repo, timeout=7200)
-        builder_sec = round(time.monotonic() - t0, 3)
-    except KeyboardInterrupt:
-        interrupted = True
-        aborted.append("KeyboardInterrupt")
-        build = {"exit": 130, "stdout": "", "stderr": "KeyboardInterrupt"}
-        builder_sec = round(time.monotonic() - t0, 3)
-    finally:
-        signal.signal(signal.SIGTERM, prev_sigterm)
-
-    ended_wall = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    usage_after = read_grok_usage()
-
+    usage_after: float | None = None
     tests_after = ""
     tests_ok = True
     tests_ran_after = False
-    if detected:
-        tests_ran_after, exit_after, tests_after = run_test_command(detected, repo)
-        if tests_ran_after:
-            tests_ok = exit_after == 0
 
-    fail_reasons: list[str] = list(aborted)
+    def _runner(cmd: list[str], cwd: Path, env: dict[str, str] | None, timeout: int) -> dict[str, Any]:
+        return guard.run(cmd, cwd, env, timeout)
+
+    try:
+        usage_before = read_grok_usage(_runner)
+        if detected:
+            _ran, _exit, tests_before = run_test_command(detected, repo, _runner)
+        if session.run_id is not None:
+            ledger.update_run(
+                ledger_path,
+                session.run_id,
+                usage_before_pct=usage_before,
+                tests_before=tests_before,
+            )
+
+        t0 = time.monotonic()
+        try:
+            build = guard.run(grok_cmd, repo, None, 7200)
+            builder_sec = round(time.monotonic() - t0, 3)
+        except KeyboardInterrupt:
+            interrupted = True
+            guard.aborted.append("KeyboardInterrupt")
+            guard.kill_child()
+            build = {"exit": 130, "stdout": "", "stderr": "KeyboardInterrupt"}
+            builder_sec = round(time.monotonic() - t0, 3)
+
+        usage_after = read_grok_usage(_runner)
+        if detected:
+            tests_ran_after, exit_after, tests_after = run_test_command(detected, repo, _runner)
+            if tests_ran_after:
+                tests_ok = exit_after == 0
+    except BaseException as exc:
+        if session.run_id is not None and not guard.finalized:
+            guard.fail_ledger(type(exc).__name__ + ": " + str(exc), duration_sec=builder_sec, builder_sec=builder_sec)
+        guard.restore()
+        raise
+
+    guard.restore()
+
+    ended_wall = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    fail_reasons: list[str] = list(guard.aborted)
     if grok_headless_permission_denied(build.get("stdout", ""), build.get("stderr", "")):
         fail_reasons.append("grok headless permission denied")
     if build["exit"] != 0:
@@ -554,8 +696,6 @@ def run_external_repo(
         notes = notes + "; " + "; ".join(fail_reasons)
 
     final_status = ledger.RUN_STATUS_COMPLETED if holdout_passed else ledger.RUN_STATUS_FAILED
-    if aborted:
-        final_status = ledger.RUN_STATUS_FAILED
 
     finish_result = session.finish(
         status=final_status,
@@ -568,6 +708,7 @@ def run_external_repo(
         usage_after_pct=usage_after,
         tests_after=tests_after,
     )
+    guard.finalized = True
     ledger_out.update(finish_result)
     out["ledger"] = ledger_out
 

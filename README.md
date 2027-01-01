@@ -296,8 +296,9 @@ python3 -m grok_factory registry update --id 9 --pr-url https://github.com/org/r
   --merge-sha 20f70e0 --retries 0 --retro-path retros/pr3.md --tests-after "181 passed"
 ```
 
-Dry runs never write to the ledger. External runs insert a `running` row before
-`grok` starts (and before baseline tests), refresh `heartbeat_at_utc` about every
+Dry runs never write to the ledger. External runs insert a `running` row right
+after the target branch is ready and before baseline tests or `grok`, refresh
+`heartbeat_at_utc` about every
 60 seconds while the build runs, then update that same row to `completed` or
 `failed` when the run ends. Branch checkout refusals record `refused` without
 starting a build. Rows with `status=running` are excluded from `registry

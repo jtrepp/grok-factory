@@ -163,6 +163,10 @@ def test_real_run_builds_in_worktree_and_verifies(tmp_path):
     # A fake builder that writes a correct pilot engine into its working directory.
     fake.write_text(
         "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"--cwd\" ]; then cd \"$2\" || exit 1; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
         "cat > examples/expense-tracker/pilot.py <<'PY'\n"
         "import calendar\n"
         "def _spent(txns, month):\n"
@@ -203,7 +207,12 @@ def test_real_run_builds_in_worktree_and_verifies(tmp_path):
     assert log["status"] == "verified"
     worktree = Path(log["plan"]["worktree"])
     assert (worktree / "examples" / "expense-tracker" / "pilot.py").is_file()
-    assert not (root / "examples" / "expense-tracker" / "pilot.py").exists()
+    # Main-branch HEAD must not pick up the worktree build (in-repo worktrees can mirror paths).
+    assert subprocess.run(
+        ["git", "show", "HEAD:examples/expense-tracker/pilot.py"],
+        cwd=root,
+        capture_output=True,
+    ).returncode != 0
     verify_stage = next(s for s in log["stages"] if s["stage"] == "verify")
     assert verify_stage["result"]["ok"], verify_stage
     assert Path(log["log_path"]).is_file()

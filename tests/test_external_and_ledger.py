@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -404,7 +407,13 @@ def _fake_grok_script(tmp_path, body: str) -> Path:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake = fake_bin / "grok"
-    fake.write_text("#!/bin/sh\n" + body + "\n")
+    usage_stub = (
+        '#!/bin/sh\n'
+        'if [ "$1" = "usage" ]; then echo \'{"usedPercent": 1}\'; exit 0; fi\n'
+        + body
+        + "\n"
+    )
+    fake.write_text(usage_stub)
     fake.chmod(0o755)
     return fake_bin
 
@@ -586,3 +595,148 @@ def test_running_rows_excluded_from_model_stats(tmp_path):
     stats = ledger.model_stats(db)
     assert len(stats) == 1
     assert stats[0]["runs"] == 1
+
+
+def test_ledger_running_row_during_baseline_tests(minimal_external_repo, tmp_path, monkeypatch):
+    brief = tmp_path / "brief.md"
+    brief.write_text("baseline\n")
+    db = tmp_path / "runs.db"
+    test_cmd = sys.executable + " -c \"import time; time.sleep(0.35)\""
+    fake_bin = _fake_grok_script(tmp_path, "echo ok")
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setenv("GROK_FACTORY_PACER", "")
+    seen_running: list[bool] = []
+
+    def poll_running() -> None:
+        for _ in range(80):
+            if db.is_file():
+                with closing(sqlite3.connect(db)) as conn:
+                    row = conn.execute("SELECT status FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+                if row and row[0] == ledger.RUN_STATUS_RUNNING:
+                    seen_running.append(True)
+                    return
+            time.sleep(0.02)
+
+    watcher = threading.Thread(target=poll_running, daemon=True)
+    watcher.start()
+    proc = subprocess.run(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/baseline-visible",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", test_cmd,
+         "--db", str(db), "--json"],
+        cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
+        capture_output=True, text=True, timeout=300,
+    )
+    watcher.join(timeout=5)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert seen_running, "ledger row was not running during baseline tests"
+
+
+def test_sigterm_terminates_runner_promptly(minimal_external_repo, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("sigterm\n")
+    db = tmp_path / "runs.db"
+    pid_file = tmp_path / "grok_child.pid"
+    fake_bin = _fake_grok_script(tmp_path, "echo $$ > " + str(pid_file) + "\nsleep 300")
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/sigterm",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--db", str(db), "--json"],
+        cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(200):
+            if pid_file.is_file():
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("grok build did not start before SIGTERM")
+
+        proc.send_signal(signal.SIGTERM)
+        t0 = time.monotonic()
+        stdout, stderr = proc.communicate(timeout=5)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, "runner did not exit promptly after SIGTERM"
+        assert proc.returncode in (128 + signal.SIGTERM, -signal.SIGTERM, 1)
+        combined = stdout + stderr
+        assert combined or proc.returncode == 128 + signal.SIGTERM
+
+        with closing(sqlite3.connect(db)) as conn:
+            status, notes = conn.execute("SELECT status, notes FROM runs WHERE id = 1").fetchone()
+        assert status == ledger.RUN_STATUS_FAILED
+        assert "SIGTERM" in notes
+
+        assert pid_file.is_file()
+        child_pid = int(pid_file.read_text().strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_spec_run_ledger_start_uses_grok_effort(monkeypatch, tmp_path):
+    captured: dict[str, str] = {}
+
+    def spy_start(self, **fields):  # type: ignore[no-untyped-def]
+        captured.update(fields)
+        self.run_id = 42
+        return 42
+
+    root = tmp_path / "proj"
+    shutil.copytree(
+        ROOT,
+        root,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".factory-runs", ".factory-worktrees"),
+    )
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "baseline")
+
+    monkeypatch.setattr(ledger.RunSession, "start", spy_start)
+    monkeypatch.setattr(factory, "_run", lambda *args, **kwargs: {"exit": 0, "stdout": "", "stderr": ""})
+    monkeypatch.setattr(
+        factory,
+        "run_verify",
+        lambda *args, **kwargs: {
+            "ok": True,
+            "steps": [],
+            "holdouts": {"ok": True, "scenarios_passed": 1, "scenarios_total": 1},
+        },
+    )
+    monkeypatch.setenv("GROK_FACTORY_APPROVE_FRONTIER", "1")
+    monkeypatch.setattr(
+        factory,
+        "pacer_status",
+        lambda root: {"configured": False, "read": True, "go": True, "detail": ""},
+    )
+
+    runs_dir = tmp_path / "runs"
+    log, code = factory.run_slice(
+        root / "examples" / "expense-tracker" / "spec.md",
+        "1",
+        dry_run=False,
+        root=root,
+        runs_dir=runs_dir,
+        record=True,
+        db=tmp_path / "runs.db",
+    )
+    assert code in (factory.EXIT_OK, factory.EXIT_FAILED)
+    assert captured.get("model_id")
+    spec = factory.parse_spec(root / "examples" / "expense-tracker" / "spec.md")
+    sl = factory.find_slice(spec, "1")
+    effort, supports = registry.grok_effort_for_model(
+        captured["model_id"],
+        factory.lane_for_slice(sl),
+        sl["size"],
+        root=root,
+        fallback_effort="medium",
+    )
+    assert captured.get("effort") == effort
+    assert supports == (effort != "")
