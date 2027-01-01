@@ -22,6 +22,37 @@
       "cost_per_slice_usd_est": 0,
       "notes": "Included flagship. Default for spec drafting and routine review."
     },
+    "grok-5-beta": {
+      "tier": "included",
+      "provider": "xai",
+      "capabilities": [
+        "spec",
+        "build",
+        "review",
+        "ui",
+        "triage"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "requires_approval": false,
+      "status": "pending-acceptance",
+      "effort_acceptance": {
+        "high": "pending-acceptance",
+        "max": "pending-acceptance"
+      },
+      "guardrails": [
+        "Do only the requested slice. If you notice other problems worth fixing, list them at the end and leave them alone.",
+        "Use high effort for hard slices. Use max only when a ledger comparison shows max beats high on that kind of task.",
+        "Keep prompts under 256k input tokens unless the task truly needs more context; longer inputs bill at 2x.",
+        "Do not commit, push, merge, or edit holdouts/."
+      ],
+      "cost_per_slice_usd_est": 0,
+      "notes": "Grok 5 beta (576k context at max effort). Not routed until acceptance completes; start effort high."
+    },
     "composer-2.5": {
       "tier": "included",
       "provider": "included-coding",

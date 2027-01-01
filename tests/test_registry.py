@@ -40,7 +40,9 @@ def test_shipped_registry_is_valid_and_covers_tiers_and_lanes():
     assert registry.validate_registry(data) == []
     tiers = {m["tier"] for m in data["models"].values()}
     assert tiers == {"included", "frontier", "local"}
-    assert {"grok-4.7", "composer-2.5", "gpt-6.3-astra", "claude-opus-5.6", "local-fast"} <= set(data["models"])
+    assert {"grok-4.7", "grok-5-beta", "composer-2.5", "gpt-6.3-astra", "claude-opus-5.6", "local-fast"} <= set(
+        data["models"]
+    )
     assert set(data["lanes"]) == {"spec", "build", "ui", "high_stakes_review", "triage", "local_background"}
     for mid, m in data["models"].items():
         if m["tier"] == "frontier":
@@ -325,6 +327,27 @@ def test_dry_run_does_not_write_ledger(tmp_path):
     assert code == 0
     assert "ledger" not in log
     assert not db.exists()
+
+
+def test_grok5_pending_not_used_by_resolve_or_included_fallback():
+    data = load()
+    g5 = data["models"]["grok-5-beta"]
+    assert g5.get("status") == "pending-acceptance"
+    assert g5["effort_acceptance"]["high"] == "pending-acceptance"
+    scratch = json.loads(json.dumps(data))
+    scratch["lanes"]["build"]["primary"] = "grok-5-beta"
+    route = registry.resolve_route("build", "M", registry=scratch)
+    assert route["model"] != "grok-5-beta"
+    assert route["model"] in ("composer-2.5", "grok-4.7")
+    assert registry.model_routable(g5) is False
+    assert registry.model_routable(g5, allow_pending=True) is True
+
+
+def test_registry_rejects_invalid_model_status(tmp_path):
+    bad = load()
+    bad["models"]["grok-4.7"]["status"] = "experimental"
+    errors = registry.validate_registry(bad)
+    assert any("status" in e for e in errors)
 
 
 def test_legacy_models_example_still_routes():

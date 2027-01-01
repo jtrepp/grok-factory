@@ -392,7 +392,10 @@ def resolve_for_external(
     effort_override: str,
 ) -> dict[str, Any]:
     data, _ = model_registry.load_valid_registry(root=factory_root)
-    result = model_registry.resolve_route(lane, size, allow_frontier, False, data)
+    allow_pending = os.environ.get("GROK_FACTORY_ACCEPTANCE", "").strip() == "1"
+    result = model_registry.resolve_route(
+        lane, size, allow_frontier, False, data, allow_pending_models=allow_pending,
+    )
     effort = result.get("effort") or ""
     if effort_override:
         if not model_supports_effort(data, result["model"]):
