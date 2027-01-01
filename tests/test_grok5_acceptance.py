@@ -17,12 +17,23 @@ from grok_factory.acceptance import harness
 from grok_factory.acceptance.registry_scratch import build_scratch_registry
 from grok_factory.acceptance.scoring import (
     checkout_paths_from_merge,
+    find_newest_session,
     overlay_paths_for_scoring,
+    parse_pacer_unified_go,
     run_score_commands,
-    scope_creep_files,
 )
-from grok_factory.acceptance.sweep import GROK5_MODEL, PlannedRun, StagedSweepPlanner, default_model_efforts
-from grok_factory.acceptance.tasks import AcceptanceTask
+from grok_factory.acceptance.sweep import (
+    ACCEPTANCE_PERMISSION_MODE,
+    BUILDER_TEST_CMD,
+    GROK5_MODEL,
+    PlannedRun,
+    RunOutcome,
+    StagedSweepPlanner,
+    default_model_efforts,
+    recommend_per_lane,
+    replay_test_verdict,
+)
+from grok_factory.acceptance.tasks import ACCEPTANCE_TASKS, AcceptanceTask
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -131,17 +142,16 @@ def test_scratch_registry_routes_candidate(tmp_path):
     assert route["model"] == "grok-4.7"
 
 
+def _simulate_from_fixture(name: str) -> dict[tuple[str, str, str], bool]:
+    raw = json.loads((ROOT / "tests" / "fixtures" / name).read_text(encoding="utf-8"))
+    out: dict[tuple[str, str, str], bool] = {}
+    for key, val in raw.items():
+        parts = key.split("|")
+        out[(parts[0], parts[1], parts[2])] = bool(val)
+    return out
+
+
 def test_dry_run_simulate_with_grok47_candidate(tmp_path):
-    sim = tmp_path / "sim.json"
-    sim.write_text(
-        json.dumps(
-            {
-                "t1|grok-4.7|high": True,
-                "t1|grok-4.7|medium": False,
-            }
-        ),
-        encoding="utf-8",
-    )
     results = tmp_path / "results"
     code = harness.execute_acceptance(
         factory_root=ROOT,
@@ -149,13 +159,110 @@ def test_dry_run_simulate_with_grok47_candidate(tmp_path):
         worktrees_dir=tmp_path / "wt",
         dry_run=True,
         candidate_replace="grok-4.7",
-        simulate={
-            ("t1", "grok-4.7", "high"): True,
-            ("t1", "grok-4.7", "medium"): False,
-        },
+        simulate=_simulate_from_fixture("grok5_sweep_simulate_g47.json"),
     )
     assert code == 0
-    assert (results / "comparison.json").is_file()
+    payload = json.loads((results / "comparison.json").read_text(encoding="utf-8"))
+    ui = payload["recommendations"]["ui"]
+    assert ui["model"] == "composer-2.5"
+    assert ui["tasks_passed"] == 1
+    assert payload["draft_registry"]["lanes"]
+
+
+def test_dry_run_grok5_plan_fixture(tmp_path):
+    results = tmp_path / "results"
+    code = harness.execute_acceptance(
+        factory_root=ROOT,
+        results_dir=results,
+        worktrees_dir=tmp_path / "wt",
+        dry_run=True,
+        simulate=_simulate_from_fixture("grok5_sweep_simulate.json"),
+    )
+    assert code == 0
+    sweep = json.loads((results / "comparison.json").read_text(encoding="utf-8"))["sweep_results"]
+    assert sweep["gd1700|grok-5-beta|max"] is True
+    assert "gd1699|grok-5-beta|low" not in sweep
+
+
+def test_pacer_parse_unified_go_nogo():
+    go_text = "As of 2026-01-01:\nunified: GO. Max slice L.\n"
+    nogo_text = "As of 2026-01-01:\nunified: NO-GO. No room.\n"
+    assert parse_pacer_unified_go(go_text) is True
+    assert parse_pacer_unified_go(nogo_text) is False
+    assert parse_pacer_unified_go("no unified line") is None
+
+
+def test_run_pacer_decide_fails_closed_without_unified(monkeypatch, tmp_path):
+    monkeypatch.setattr(harness, "PACER_SCRIPT", tmp_path / "usage_pacer.py")
+    harness.PACER_SCRIPT.write_text("# stub\n", encoding="utf-8")
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="As of 2026\nsomething else\n", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    go, detail = harness.run_pacer_decide()
+    assert go is False
+    assert "unified" in detail.lower()
+
+
+def test_replay_verdict_ignores_runner_exit():
+    assert replay_test_verdict(score_ok=True) is True
+    assert replay_test_verdict(score_ok=False) is False
+
+
+def test_recommend_per_lane_needs_lane_wide_passes():
+    lane_tasks = {"build-infra": ["a", "b"]}
+    models = {"grok-5-beta": ["high"], "composer-2.5": None}
+    outcomes = [
+        RunOutcome("a", "grok-5-beta", "high", True, lane="build-infra", scope_creep_files=[]),
+    ]
+    sweep = {("a", "grok-5-beta", "high"): True}
+    rec = recommend_per_lane(
+        outcomes,
+        lanes=["build-infra"],
+        lane_tasks=lane_tasks,
+        models=models,
+        sweep_results=sweep,
+    )
+    assert rec["build-infra"]["model"] is None
+    sweep[("b", "grok-5-beta", "high")] = True
+    outcomes.append(RunOutcome("b", "grok-5-beta", "high", True, lane="build-infra", scope_creep_files=[]))
+    rec2 = recommend_per_lane(
+        outcomes,
+        lanes=["build-infra"],
+        lane_tasks=lane_tasks,
+        models=models,
+        sweep_results=sweep,
+    )
+    assert rec2["build-infra"]["model"] == "grok-5-beta"
+
+
+def test_score_missing_file_fails(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    ok, out = run_score_commands((sys.executable + " -m pytest -q missing_test.py",), repo)
+    assert not ok
+    assert "missing" in out.lower()
+
+
+def test_find_newest_session_skips_dirs_without_meta(tmp_path):
+    root = tmp_path / "sessions"
+    root.mkdir()
+    stray = root / "no-meta-dir"
+    stray.mkdir()
+    (stray / "touch").write_text("x", encoding="utf-8")
+    assert find_newest_session(root, cwd=tmp_path, model="grok-5-beta") is None
+
+
+def test_runner_uses_stub_test_cmd_not_scoring():
+    task = next(t for t in ACCEPTANCE_TASKS if t.id == "gd1700")
+    run = PlannedRun("gd1700", GROK5_MODEL, "high")
+    line = harness.runner_command_line(ROOT, ROOT / "x.json", task, run, Path("/wt"), "br")
+    assert BUILDER_TEST_CMD in line
+    assert "test_merge_gate_rerun_guard" not in line
+    assert ACCEPTANCE_PERMISSION_MODE in line
 
 
 def test_lock_and_idempotent_if_available(tmp_path, monkeypatch):
@@ -229,4 +336,4 @@ def test_dry_run_does_not_touch_live_ledger(tmp_path, monkeypatch):
 
 def test_budget_stop_constant():
     assert harness.PER_RUN_METER_CAP == 2.0
-    assert harness.DEFAULT_BUDGET_PCT == 12.0
+    assert harness.DEFAULT_BUDGET_PCT == 8.0

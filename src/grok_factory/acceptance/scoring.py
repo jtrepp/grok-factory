@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import subprocess
@@ -81,8 +82,11 @@ def run_score_commands(commands: tuple[str, ...], cwd: Path, env: dict[str, str]
             clean_env.pop(key, None)
     combined = ""
     for cmd in commands:
+        argv = shlex.split(cmd)
+        if not _score_targets_exist(argv, cwd):
+            return False, combined + f"score target missing for: {cmd}\n"
         proc = subprocess.run(
-            shlex.split(cmd),
+            argv,
             cwd=str(cwd),
             capture_output=True,
             text=True,
@@ -92,7 +96,74 @@ def run_score_commands(commands: tuple[str, ...], cwd: Path, env: dict[str, str]
         combined += proc.stdout + proc.stderr
         if proc.returncode != 0:
             return False, combined
+        if _pytest_collected_zero(combined):
+            return False, combined + "pytest collected zero tests\n"
     return True, combined
+
+
+def _score_targets_exist(argv: list[str], cwd: Path) -> bool:
+    """Require explicit pytest/npm test paths to exist before running."""
+    for token in argv:
+        if token.startswith("-"):
+            continue
+        if "/" in token or token.endswith(".py") or token.endswith(".mjs"):
+            path = token.split(":", 1)[0]
+            if not (cwd / path).exists():
+                return False
+    return True
+
+
+def _pytest_collected_zero(output: str) -> bool:
+    return "no tests ran" in output.lower() or "collected 0 items" in output.lower()
+
+
+_PACER_UNIFIED = re.compile(r"unified:\s*(GO|NO-GO)\b", re.IGNORECASE)
+
+
+def parse_pacer_unified_go(text: str) -> bool | None:
+    """Parse usage_pacer decide human output; None when the unified line is absent."""
+    for line in text.splitlines():
+        m = _PACER_UNIFIED.search(line)
+        if m:
+            return m.group(1).upper() == "GO"
+    return None
+
+
+def parse_session_id_from_run_log(log: dict[str, Any]) -> str | None:
+    """Extract session_id from grok_factory external run JSON (headless grok output)."""
+    if not isinstance(log, dict):
+        return None
+    raw = log.get("session_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    for stage in log.get("stages") or []:
+        if not isinstance(stage, dict) or stage.get("stage") != "build":
+            continue
+        blob = (stage.get("output") or "") + (stage.get("stdout") or "")
+        sid = _session_id_from_text(blob)
+        if sid:
+            return sid
+    for key in ("stdout", "output"):
+        sid = _session_id_from_text(str(log.get(key) or ""))
+        if sid:
+            return sid
+    return None
+
+
+def _session_id_from_text(text: str) -> str | None:
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        m = re.search(r'"session_id"\s*:\s*"([^"]+)"', text)
+        return m.group(1) if m else None
+    if isinstance(data, dict):
+        sid = data.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            return sid.strip()
+    return None
 
 
 def scope_creep_files(task: AcceptanceTask, worktree: Path) -> list[str]:
@@ -143,8 +214,6 @@ def parse_usage_json(session_dir: Path) -> dict[str, Any]:
     if not usage_file.is_file():
         return {}
     try:
-        import json
-
         data = json.loads(usage_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
@@ -167,15 +236,23 @@ def find_newest_session(sessions_root: Path, *, cwd: Path, model: str) -> str | 
         if not child.is_dir():
             continue
         meta = child / "meta.json"
-        if meta.is_file():
+        if not meta.is_file():
+            continue
+        try:
+            text = meta.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if model not in text and not meta_re.search(text):
+            continue
+        if cwd_s not in text and "workspacePaths" in text:
             try:
-                text = meta.read_text(encoding="utf-8")
-            except OSError:
+                paths = json.loads(text).get("workspacePaths") or []
+                if cwd_s not in [str(Path(p).resolve()) for p in paths]:
+                    continue
+            except (ValueError, TypeError, OSError):
                 continue
-            if model not in text and not meta_re.search(text):
-                continue
-            if cwd_s not in text:
-                continue
+        elif cwd_s not in text:
+            continue
         try:
             mtime = child.stat().st_mtime
         except OSError:

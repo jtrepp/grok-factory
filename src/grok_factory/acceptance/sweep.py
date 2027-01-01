@@ -13,6 +13,9 @@ COMPOSER_MODEL = "composer-2.5"
 EFFORT_ORDER = ("low", "medium", "high", "max")
 MODEL_PREFERENCE = (COMPOSER_MODEL, GROK47_MODEL, GROK5_MODEL)
 
+ACCEPTANCE_PERMISSION_MODE = "bypassPermissions"
+BUILDER_TEST_CMD = "true"
+
 
 def default_model_efforts(*, replace_grok5_with: str | None = None) -> dict[str, list[str] | None]:
     """Model -> supported efforts, or None for models without effort flags."""
@@ -30,6 +33,32 @@ def default_model_efforts(*, replace_grok5_with: str | None = None) -> dict[str,
     if replace_grok5_with and replace_grok5_with != GROK5_MODEL:
         efforts.pop(GROK5_MODEL, None)
     return efforts
+
+
+def planned_arms(models: dict[str, list[str] | None] | None = None) -> list[tuple[str, str]]:
+    models = models or default_model_efforts()
+    arms: list[tuple[str, str]] = []
+    for model, efforts in models.items():
+        if efforts is None:
+            arms.append((model, ""))
+        else:
+            for effort in efforts:
+                arms.append((model, effort))
+    return arms
+
+
+def run_stage_label(run: "PlannedRun") -> str:
+    if not run.effort:
+        return "stage 1 (composer, no effort ladder)"
+    if run.effort == "high":
+        return "stage 1 high"
+    if run.effort == "max":
+        return "max after high failure"
+    if run.effort == "medium":
+        return "step-down medium"
+    if run.effort == "low":
+        return "step-down low"
+    return "effort " + run.effort
 
 
 @dataclass
@@ -55,6 +84,7 @@ class RunOutcome:
     usage_delta: float | None = None
     review_rounds: int | str = 0
     tokens: dict[str, Any] = field(default_factory=dict)
+    build_ok: bool = True
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -155,34 +185,107 @@ def model_rank(model: str) -> int:
         return len(MODEL_PREFERENCE)
 
 
+def replay_test_verdict(*, score_ok: bool) -> bool:
+    """Pass/fail comes from harness scoring after overlay; not from the factory runner exit code."""
+    return score_ok
+
+
+def _outcome_index(outcomes: list[RunOutcome]) -> dict[tuple[str, str, str], RunOutcome]:
+    return {o.key: o for o in outcomes}
+
+
+def _arm_stats(
+    lane_tasks: list[str],
+    model: str,
+    effort: str,
+    outcomes: list[RunOutcome],
+    sweep_results: dict[tuple[str, str, str], bool],
+) -> dict[str, Any]:
+    idx = _outcome_index(outcomes)
+    passed_tasks = 0
+    creep = 0
+    usage_vals: list[float] = []
+    time_vals: list[float] = []
+    for tid in lane_tasks:
+        key = (tid, model, effort or "")
+        if sweep_results.get(key, False):
+            passed_tasks += 1
+        o = idx.get(key)
+        if o is not None:
+            creep += len(o.scope_creep_files)
+            if o.usage_delta is not None:
+                usage_vals.append(float(o.usage_delta))
+            if o.builder_sec is not None:
+                time_vals.append(float(o.builder_sec))
+    total = len(lane_tasks)
+    return {
+        "model": model,
+        "effort": effort or "(none)",
+        "tasks_passed": passed_tasks,
+        "tasks_total": total,
+        "scope_creep_files": creep,
+        "usage_delta_sum": sum(usage_vals) if usage_vals else None,
+        "builder_sec_sum": sum(time_vals) if time_vals else None,
+    }
+
+
 def recommend_per_lane(
     outcomes: list[RunOutcome],
     *,
     lanes: list[str],
+    lane_tasks: dict[str, list[str]],
+    models: dict[str, list[str] | None],
+    sweep_results: dict[tuple[str, str, str], bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Pick cheapest passing model/effort per lane; tie-break usage then builder time."""
+    """Cheapest arm that reaches the best pass+quality bar in each lane."""
+    sweep_results = sweep_results or {o.key: o.passed for o in outcomes}
+    arms = planned_arms(models)
     rec: dict[str, dict[str, Any]] = {}
+
+    def cost_key(row: dict[str, Any]) -> tuple:
+        eff = row.get("effort") or ""
+        if eff == "(none)":
+            eff = ""
+        return (
+            effort_rank(str(eff)),
+            model_rank(str(row.get("model") or "")),
+            row.get("usage_delta_sum") if row.get("usage_delta_sum") is not None else 9999.0,
+            row.get("builder_sec_sum") if row.get("builder_sec_sum") is not None else 9999.0,
+        )
+
     for lane in lanes:
-        passed = [o for o in outcomes if o.lane == lane and o.passed]
-        if not passed:
-            rec[lane] = {"model": None, "effort": None, "note": "no passing replay arm"}
+        tasks = lane_tasks.get(lane, [])
+        if not tasks:
+            rec[lane] = {"model": None, "effort": None, "note": "no tasks in lane"}
             continue
-
-        def sort_key(o: RunOutcome) -> tuple:
-            return (
-                effort_rank(o.effort),
-                model_rank(o.model),
-                o.usage_delta if o.usage_delta is not None else 9999.0,
-                o.builder_sec if o.builder_sec is not None else 9999.0,
-            )
-
-        best = min(passed, key=sort_key)
+        table = [_arm_stats(tasks, model, effort, outcomes, sweep_results) for model, effort in arms]
+        total = len(tasks)
+        full_pass = [r for r in table if r["tasks_passed"] == total and total > 0]
+        if not full_pass:
+            rec[lane] = {
+                "model": None,
+                "effort": None,
+                "note": "no passing replay arm",
+                "arm_table": table,
+            }
+            continue
+        top_pass = max(r["tasks_passed"] for r in table)
+        at_top = [r for r in full_pass if r["tasks_passed"] == top_pass]
+        min_creep = min(r["scope_creep_files"] for r in at_top)
+        at_quality = [r for r in at_top if r["scope_creep_files"] == min_creep]
+        ranked = sorted(at_quality, key=cost_key)
+        winner = ranked[0]
+        runners_up = ranked[1:4]
         rec[lane] = {
-            "model": best.model,
-            "effort": best.effort or "(none)",
-            "task_id": best.task_id,
-            "usage_delta": best.usage_delta,
-            "builder_sec": best.builder_sec,
+            "model": winner["model"],
+            "effort": winner["effort"],
+            "tasks_passed": winner["tasks_passed"],
+            "tasks_total": winner["tasks_total"],
+            "scope_creep_files": winner["scope_creep_files"],
+            "usage_delta_sum": winner["usage_delta_sum"],
+            "builder_sec_sum": winner["builder_sec_sum"],
             "status": "pending-acceptance",
+            "arm_table": table,
+            "runners_up": runners_up,
         }
     return rec

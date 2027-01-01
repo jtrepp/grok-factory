@@ -20,19 +20,24 @@ from grok_factory.acceptance.registry_scratch import build_scratch_registry
 from grok_factory.acceptance.scoring import (
     checkout_paths_from_merge,
     find_newest_session,
-    merge_changed_paths,
     overlay_paths_for_scoring,
+    parse_pacer_unified_go,
+    parse_session_id_from_run_log,
     parse_usage_json,
     run_score_commands,
     scope_creep_files,
 )
 from grok_factory.acceptance.sweep import (
+    ACCEPTANCE_PERMISSION_MODE,
+    BUILDER_TEST_CMD,
     GROK5_MODEL,
     PlannedRun,
     RunOutcome,
     StagedSweepPlanner,
     default_model_efforts,
     recommend_per_lane,
+    replay_test_verdict,
+    run_stage_label,
 )
 from grok_factory.acceptance.tasks import ACCEPTANCE_TASKS, AcceptanceTask, task_by_id
 from grok_factory.paths import find_root
@@ -51,7 +56,9 @@ VERIFY_SERVED_SCRIPT = Path("/Users/jtrepp/grok_development/home-lab/scripts/ver
 DEFAULT_WORKTREES = Path("/Users/jtrepp/grok_wt/g5-acceptance")
 DEFAULT_RESULTS = Path(".grok-factory/grok5-acceptance")
 PER_RUN_METER_CAP = 2.0
-DEFAULT_BUDGET_PCT = 12.0
+# Up to 42 replay arms (6 tasks × 7 model/effort arms when every high pass steps down).
+# Recent composer arms average ~0.08 meter points; high/max Grok arms cost more (~0.12–0.20).
+DEFAULT_BUDGET_PCT = 8.0
 
 RunSubprocess = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -131,16 +138,14 @@ def run_pacer_decide(python: str = sys.executable) -> tuple[bool, str]:
         data = json.loads(proc.stdout)
         if isinstance(data, dict) and "pools" in data:
             uni = (data.get("pools") or {}).get("unified") or {}
-            go = bool(uni.get("go", data.get("go", True)))
-            return go, proc.stdout.strip()
+            if "go" in uni:
+                return bool(uni["go"]), proc.stdout.strip()
     except ValueError:
         pass
-    first = out.split()[0].upper() if out.split() else ""
-    if first == "NO-GO":
-        return False, out.strip().splitlines()[0] if out.strip() else "NO-GO"
-    if first == "GO":
-        return True, out.strip().splitlines()[0] if out.strip() else "GO"
-    return proc.returncode == 0, out.strip()[:200]
+    unified = parse_pacer_unified_go(out)
+    if unified is None:
+        return False, "usage_pacer: missing unified GO/NO-GO line"
+    return unified, out.strip()[:400]
 
 
 def read_meter_pct() -> float | None:
@@ -156,7 +161,7 @@ def read_meter_pct() -> float | None:
 
 
 def served_model_probe(grok_bin: str, model: str, cwd: Path, sessions_root: Path) -> tuple[bool, str]:
-    session_id = uuid.uuid4().hex
+    session_id = str(uuid.uuid4())
     cmd = [
         grok_bin,
         "-p",
@@ -176,9 +181,10 @@ def served_model_probe(grok_bin: str, model: str, cwd: Path, sessions_root: Path
     if proc.returncode != 0:
         return False, "grok probe failed: " + (proc.stderr or proc.stdout)[:300]
     sid = session_id
-    found = find_newest_session(sessions_root, cwd=cwd, model=model)
-    if found:
-        sid = found
+    if not (sessions_root / session_id).is_dir():
+        found = find_newest_session(sessions_root, cwd=cwd, model=model)
+        if found:
+            sid = found
     if not VERIFY_SERVED_SCRIPT.is_file():
         return True, "verify_served_model.py missing; skipped"
     verify = subprocess.run(
@@ -195,7 +201,7 @@ def served_model_probe(grok_bin: str, model: str, cwd: Path, sessions_root: Path
 def create_worktree(source: Path, base: str, dest: Path, branch: str) -> str | None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
-        subprocess.run(["git", "worktree", "remove", "--force", str(dest)], cwd=str(source), timeout=120)
+        cleanup_replay_worktree(source, dest, branch)
     proc = subprocess.run(
         ["git", "worktree", "add", "-b", branch, str(dest), base],
         cwd=str(source),
@@ -203,9 +209,23 @@ def create_worktree(source: Path, base: str, dest: Path, branch: str) -> str | N
         text=True,
         timeout=300,
     )
+    if proc.returncode != 0 and "already exists" in (proc.stderr or proc.stdout or ""):
+        subprocess.run(["git", "branch", "-D", branch], cwd=str(source), capture_output=True, timeout=60)
+        proc = subprocess.run(
+            ["git", "worktree", "add", "-b", branch, str(dest), base],
+            cwd=str(source),
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
     if proc.returncode != 0:
         return proc.stderr or proc.stdout
     return None
+
+
+def cleanup_replay_worktree(source: Path, dest: Path, branch: str) -> None:
+    subprocess.run(["git", "worktree", "remove", "--force", str(dest)], cwd=str(source), timeout=120)
+    subprocess.run(["git", "branch", "-D", branch], cwd=str(source), capture_output=True, timeout=60)
 
 
 def run_factory_arm(
@@ -242,9 +262,11 @@ def run_factory_arm(
         + "-"
         + run.model
         + (("-" + run.effort) if run.effort else ""),
+        "--test-cmd",
+        BUILDER_TEST_CMD,
+        "--permission-mode",
+        ACCEPTANCE_PERMISSION_MODE,
     ]
-    if task.score_commands:
-        cmd.extend(["--test-cmd", task.score_commands[0]])
     if run.effort:
         cmd.extend(["--effort", run.effort])
     if dry_run:
@@ -290,7 +312,9 @@ def runner_command_line(
         "--brief",
         str(brief),
         "--test-cmd",
-        task.score_commands[0] if task.score_commands else "true",
+        BUILDER_TEST_CMD,
+        "--permission-mode",
+        ACCEPTANCE_PERMISSION_MODE,
         "--slice",
         "grok5-accept-"
         + task.id
@@ -326,6 +350,7 @@ def execute_acceptance(
     task_ids = [t.id for t in tasks]
     models = default_model_efforts(replace_grok5_with=candidate_replace)
     lanes = sorted({t.lane for t in tasks})
+    lane_tasks = {lane: [t.id for t in tasks if t.lane == lane] for lane in lanes}
     planner = StagedSweepPlanner(task_ids, models)
     outcomes: list[RunOutcome] = []
     meter_start = read_meter_pct()
@@ -336,20 +361,45 @@ def execute_acceptance(
         if not quiet:
             print(msg)
 
-    if simulate is not None and dry_run:
+    def _lane_rec() -> dict[str, dict[str, Any]]:
+        return recommend_per_lane(
+            outcomes,
+            lanes=lanes,
+            lane_tasks=lane_tasks,
+            models=models,
+            sweep_results=planner.results,
+        )
+
+    if dry_run and simulate is not None:
         order = planner.simulate_all(simulate)
-        stage = 0
         for run in order:
             task = task_by_id(run.task_id)
             assert task
             reg = registry_dir / f"{run.task_id}-{run.model}-{run.effort or 'none'}.json"
             build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
             wt = worktrees_dir / "dry-run" / run.task_id / run.model / (run.effort or "none")
-            branch = "g5-dry/" + run.task_id
+            branch = "g5-dry/" + run.task_id + "/" + uuid.uuid4().hex[:8]
             line = runner_command_line(factory_root, reg, task, run, wt, branch)
             passed = simulate.get(run.key, False)
+            label = run_stage_label(run)
             follow = planner.mark_complete(run, passed)
-            log(f"stage run: task={run.task_id} model={run.model} effort={run.effort or '(none)'} pass={passed}")
+            creep = 0 if passed else 2
+            outcomes.append(
+                RunOutcome(
+                    task_id=task.id,
+                    model=run.model,
+                    effort=run.effort,
+                    passed=passed,
+                    lane=task.lane,
+                    scope_creep_files=["extra"] * creep,
+                    builder_sec=120.0,
+                    usage_delta=0.08,
+                    build_ok=True,
+                )
+            )
+            log(
+                f"{label}: task={run.task_id} model={run.model} effort={run.effort or '(none)'} pass={passed}"
+            )
             log("  " + line)
             if follow:
                 log("  follow-ups: " + ", ".join(f"{f.model}/{f.effort or 'none'}" for f in follow))
@@ -358,13 +408,16 @@ def execute_acceptance(
                 "lane": task.lane,
                 "model": run.model,
                 "effort": run.effort or "",
+                "stage": label,
                 "pass": passed,
+                "scope_creep_count": creep,
+                "usage_delta": 0.08,
+                "builder_sec": 120.0,
             })
-        rec = recommend_per_lane(outcomes, lanes=lanes)
-        for row in comparison:
-            if task_by_id(row["task"]):
-                row["lane"] = task_by_id(row["task"]).lane  # type: ignore
-        _write_reports(results_dir, comparison, rec, dry_run=True, planner=planner)
+        rec = _lane_rec()
+        draft = _draft_lane_registry(rec)
+        _write_reports(results_dir, comparison, rec, dry_run=True, planner=planner, draft=draft)
+        _print_recommendation_tables(rec, log)
         return EXIT_OK
 
     if dry_run:
@@ -374,13 +427,27 @@ def execute_acceptance(
             if not task:
                 planner.mark_complete(run, False)
                 continue
-            reg = registry_dir / f"{run.task_id}-{run.model}.json"
+            reg = registry_dir / f"{run.task_id}-{run.model}-{run.effort or 'x'}.json"
             build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
             wt = worktrees_dir / run.task_id / run.model
             branch = "g5-dry/" + run.task_id + "/" + uuid.uuid4().hex[:8]
-            log(runner_command_line(factory_root, reg, task, run, wt, branch))
-            planner.mark_complete(run, True)
-        _write_reports(results_dir, comparison, recommend_per_lane(outcomes, lanes=lanes), dry_run=True, planner=planner)
+            passed = True
+            outcomes.append(
+                RunOutcome(
+                    task_id=task.id,
+                    model=run.model,
+                    effort=run.effort,
+                    passed=passed,
+                    lane=task.lane,
+                    scope_creep_files=[],
+                    builder_sec=60.0,
+                    usage_delta=0.08,
+                )
+            )
+            log(run_stage_label(run) + ": " + runner_command_line(factory_root, reg, task, run, wt, branch))
+            planner.mark_complete(run, passed)
+        rec = _lane_rec()
+        _write_reports(results_dir, comparison, rec, dry_run=True, planner=planner, draft=_draft_lane_registry(rec))
         return EXIT_OK
 
     go, pacer_detail = run_pacer_decide()
@@ -398,12 +465,23 @@ def execute_acceptance(
     db_path = factory_root / ".grok-factory" / "runs.db"
     start_budget = meter_start or 0.0
 
+    stop_reason: str | None = None
+    stop_code = EXIT_OK
+
     while planner.pending():
+        go_mid, pacer_mid = run_pacer_decide()
+        if not go_mid:
+            stop_reason = "pacer NO-GO between runs: " + pacer_mid
+            stop_code = EXIT_PACER_NOGO
+            log(stop_reason)
+            break
         if meter_start is not None:
             now = read_meter_pct()
             if now is not None and now - start_budget >= budget_pct:
-                log(f"budget stop: meter moved {now - start_budget:.2f} pts (cap {budget_pct})")
-                return EXIT_BUDGET
+                stop_reason = f"budget stop: meter moved {now - start_budget:.2f} pts (cap {budget_pct})"
+                stop_code = EXIT_BUDGET
+                log(stop_reason)
+                break
         run = planner.pending()[0]
         task = task_by_id(run.task_id)
         if not task:
@@ -412,7 +490,15 @@ def execute_acceptance(
         before = read_meter_pct()
         reg = registry_dir / f"{run.task_id}-{run.model}-{run.effort or 'x'}.json"
         build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
-        branch = "g5-accept/" + task.id + "/" + run.model.replace(".", "-") + ("/" + run.effort if run.effort else "")
+        branch = (
+            "g5-accept/"
+            + task.id
+            + "/"
+            + run.model.replace(".", "-")
+            + ("/" + run.effort if run.effort else "")
+            + "/"
+            + uuid.uuid4().hex[:8]
+        )
         wt = worktrees_dir / task.id / run.model / (run.effort or "base")
         err = create_worktree(task.repo, task.base_commit, wt, branch)
         if err:
@@ -428,10 +514,16 @@ def execute_acceptance(
         creep = scope_creep_files(task, wt)
         after = read_meter_pct()
         if before is not None and after is not None and after - before > PER_RUN_METER_CAP:
-            log(f"per-run meter cap exceeded: {after - before:.2f} > {PER_RUN_METER_CAP}")
-            return EXIT_BUDGET
-        passed = score_ok and code == 0
-        session_id = find_newest_session(sessions_root, cwd=wt, model=run.model)
+            stop_reason = f"per-run meter cap exceeded: {after - before:.2f} > {PER_RUN_METER_CAP}"
+            stop_code = EXIT_BUDGET
+            log(stop_reason)
+            cleanup_replay_worktree(task.repo, wt, branch)
+            break
+        build_ok = code == 0
+        passed = replay_test_verdict(score_ok=score_ok)
+        session_id = parse_session_id_from_run_log(meta.get("json") or {})
+        if not session_id:
+            session_id = find_newest_session(sessions_root, cwd=wt, model=run.model)
         served_ok = True
         if session_id and VERIFY_SERVED_SCRIPT.is_file():
             v = subprocess.run(
@@ -453,6 +545,7 @@ def execute_acceptance(
             usage_delta=(after - before) if before is not None and after is not None else None,
             review_rounds=0,
             tokens=tokens,
+            build_ok=build_ok,
         )
         outcomes.append(outcome)
         comparison.append({
@@ -460,27 +553,71 @@ def execute_acceptance(
             "lane": task.lane,
             "model": run.model,
             "effort": run.effort or "",
+            "stage": run_stage_label(run),
             "pass": outcome.passed,
+            "score_pass": passed,
+            "build_ok": build_ok,
             "scope_creep_count": len(creep),
             "usage_delta": outcome.usage_delta,
             "builder_sec": outcome.builder_sec,
             "review_rounds": 0,
             "served_verified": served_ok,
+            "permission_mode": ACCEPTANCE_PERMISSION_MODE,
         })
-        planner.mark_complete(run, outcome.passed)
-        subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=str(task.repo), timeout=120)
+        planner.mark_complete(run, passed)
+        cleanup_replay_worktree(task.repo, wt, branch)
 
-    rec = recommend_per_lane(outcomes, lanes=lanes)
+    sweep_finished = not planner.pending() and stop_reason is None
+    rec = _lane_rec()
     draft = _draft_lane_registry(rec)
-    payload = {
-        "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    _write_reports(results_dir, comparison, rec, dry_run=False, planner=planner, draft=draft)
+    _print_recommendation_tables(rec, log)
+
+    if sweep_finished:
+        payload = {
+            "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "sweep_finished": True,
+            "outcomes": [o.__dict__ for o in outcomes],
+            "recommendations": rec,
+            "draft_lanes": draft,
+        }
+        write_marker(results_dir, payload)
+        return EXIT_OK
+    partial = {
+        "sweep_finished": False,
+        "stop_reason": stop_reason,
         "outcomes": [o.__dict__ for o in outcomes],
         "recommendations": rec,
-        "draft_lanes": draft,
     }
-    write_marker(results_dir, payload)
-    _write_reports(results_dir, comparison, rec, dry_run=False, planner=planner, draft=draft)
-    return EXIT_OK if all(o.passed for o in outcomes) else EXIT_FAILED
+    (results_dir / "acceptance_partial.json").write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
+    return stop_code if stop_code != EXIT_OK else EXIT_FAILED
+
+
+def _print_recommendation_tables(rec: dict[str, dict[str, Any]], log: Callable[[str], None]) -> None:
+    log("")
+    log("## Per-lane recommendations")
+    for lane, row in rec.items():
+        if not row.get("model"):
+            log(f"- **{lane}**: {row.get('note', row)}")
+            continue
+        log(
+            f"- **{lane}**: {row['model']} @ {row['effort']} "
+            f"({row.get('tasks_passed')}/{row.get('tasks_total')} tasks, "
+            f"scope creep {row.get('scope_creep_files')}, "
+            f"usage Σ {row.get('usage_delta_sum')}, "
+            f"time Σ {row.get('builder_sec_sum')}s)"
+        )
+        for alt in row.get("runners_up") or []:
+            log(
+                f"    runner-up: {alt['model']} @ {alt['effort']} "
+                f"({alt['tasks_passed']}/{alt['tasks_total']}, creep {alt['scope_creep_files']})"
+            )
+        log("    arm table:")
+        for arm in row.get("arm_table") or []:
+            log(
+                f"      {arm['model']}/{arm['effort']}: {arm['tasks_passed']}/{arm['tasks_total']} pass, "
+                f"creep {arm['scope_creep_files']}, usage {arm.get('usage_delta_sum')}, time {arm.get('builder_sec_sum')}"
+            )
 
 
 def _draft_lane_registry(rec: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -527,7 +664,19 @@ def _write_reports(
     lines.append("")
     lines.append("## Per-lane recommendations")
     for lane, row in recommendations.items():
-        lines.append(f"- **{lane}**: {row}")
+        if not row.get("model"):
+            lines.append(f"- **{lane}**: {row.get('note', row)}")
+            continue
+        lines.append(
+            f"- **{lane}**: {row['model']} @ {row['effort']} — "
+            f"{row.get('tasks_passed')}/{row.get('tasks_total')} tasks, "
+            f"scope creep {row.get('scope_creep_files')}"
+        )
+        for alt in row.get("runners_up") or []:
+            lines.append(
+                f"  - runner-up: {alt['model']} @ {alt['effort']} "
+                f"({alt['tasks_passed']}/{alt['tasks_total']}, creep {alt['scope_creep_files']})"
+            )
     (results_dir / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

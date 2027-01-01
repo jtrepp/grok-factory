@@ -389,11 +389,24 @@ the effort under test:
 
 ```bash
 python3 scripts/grok5_acceptance.py --dry-run --candidate grok-4.7 \
+  --simulate tests/fixtures/grok5_sweep_simulate_g47.json
+```
+
+Dry-run the full **grok-5-beta** staged plan (no `--candidate`; does not
+require the model to be installed):
+
+```bash
+python3 scripts/grok5_acceptance.py --dry-run \
   --simulate tests/fixtures/grok5_sweep_simulate.json
 ```
 
-Defaults: `--budget-pct 12` weekly meter points for the whole harness, and a
-**2 point** per-run stop if a single replay moves the meter more than that.
+Defaults: `--budget-pct 8` weekly meter points for the whole harness (up to
+42 replay arms at ~6 tasks × 7 arms when every high pass steps down; recent
+composer arms average ~0.08 meter points and high/max Grok arms cost more, so
+8 points covers a full sweep with modest headroom without funding a runaway),
+and a **2 point** per-run stop if a single replay moves the meter more than
+that. Replays use `--permission-mode bypassPermissions` (same as real build
+slices).
 Results land under `.grok-factory/grok5-acceptance/` (gitignored). Replay
 worktrees default to `/Users/jtrepp/grok_wt/g5-acceptance/`.
 
@@ -401,9 +414,12 @@ Scoring uses the test files from each task's **merge** commit overlaid onto the
 post-build worktree so pass/fail matches the known-good PR tests, not whatever
 new tests the model added.
 
-Acceptance ledger rows may look like factory slice launches to home-lab
-`invariant_check`; they are tagged in `slice_id` with `grok5-accept-` for
-filtering.
+Acceptance ledger rows look like ordinary factory slice launches to home-lab
+`invariant_check` (it counts every row in `runs.db` by timestamp). Each replay
+uses `slice_id` prefixed with `grok5-accept-` so you can tell them apart; the
+builder stage runs `--test-cmd true` and pass/fail is scored separately after
+overlaying merge tests. `tests_after` in the ledger reflects that stub, not the
+acceptance pytest commands.
 
 | Exit | Meaning |
 | --- | --- |
