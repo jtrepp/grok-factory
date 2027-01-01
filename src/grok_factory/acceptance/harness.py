@@ -32,6 +32,7 @@ from grok_factory.acceptance.benchmark import (
     load_benchmark_policy,
     model_is_paid,
     plan_lines,
+    paid_benchmark_allow_frontier,
     resolve_benchmark_models,
     resolve_run_cost_usd,
     validate_tasks_table,
@@ -304,6 +305,7 @@ def run_factory_arm(
     slice_prefix: str = "grok5-accept-",
     use_ledger: bool = True,
     slice_extra: str = "",
+    allow_frontier: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     brief = task.brief_path_for(factory_root)
     slice_id = (
@@ -340,6 +342,8 @@ def run_factory_arm(
         cmd.append("--ledger")
     if run.effort:
         cmd.extend(["--effort", run.effort])
+    if allow_frontier:
+        cmd.append("--allow-frontier")
     if dry_run:
         cmd.append("--dry-run")
     if db_path and use_ledger:
@@ -405,6 +409,7 @@ def runner_command_line(
     slice_prefix: str = "grok5-accept-",
     use_ledger: bool = True,
     slice_extra: str = "",
+    allow_frontier: bool = False,
 ) -> str:
     brief = task.brief_path_for(factory_root)
     slice_id = (
@@ -441,6 +446,8 @@ def runner_command_line(
         cmd.append("--ledger")
     if run.effort:
         cmd.extend(["--effort", run.effort])
+    if allow_frontier:
+        cmd.append("--allow-frontier")
     env = (
         "GROK_FACTORY_REGISTRY="
         + shlex.quote(str(registry_path))
@@ -848,6 +855,8 @@ def _benchmark_planned_run_line(
     run: BenchmarkRun,
     worktree: Path,
     branch: str,
+    *,
+    allow_frontier: bool = False,
 ) -> str:
     planned = PlannedRun(run.task_id, run.model, run.effort)
     return runner_command_line(
@@ -860,6 +869,7 @@ def _benchmark_planned_run_line(
         slice_prefix=BENCHMARK_SLICE_PREFIX,
         use_ledger=False,
         slice_extra="-a" + str(run.attempt),
+        allow_frontier=allow_frontier,
     )
 
 
@@ -923,13 +933,23 @@ def execute_workflow_benchmark(
     cap = float(policy.get("paid_cost_cap_usd", PAID_COST_CAP_USD))
 
     def planned_line(task: AcceptanceTask, run: BenchmarkRun) -> str:
+        reg = registry_dir / f"plan-{run.task_id}-{run.model}-a{run.attempt}.json"
+        frontier = paid_benchmark_allow_frontier(reg_data, allow_paid=allow_paid, model_id=run.model)
+        build_scratch_registry(
+            factory_root,
+            lane=task.lane,
+            model_id=run.model,
+            dest=reg,
+            allow_frontier=frontier,
+        )
         return _benchmark_planned_run_line(
             factory_root,
-            reg_path,
+            reg,
             task,
             run,
             worktrees_dir / "dry-run" / run.task_id / run.model,
             "wf-bench/" + run.task_id + "/" + uuid.uuid4().hex[:8],
+            allow_frontier=frontier,
         )
 
     if dry_run:
@@ -986,7 +1006,14 @@ def execute_workflow_benchmark(
 
         before = read_meter_pct(grok_bin)
         reg = registry_dir / f"{run.task_id}-{run.model}-a{run.attempt}.json"
-        build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
+        frontier = paid_benchmark_allow_frontier(reg_data, allow_paid=allow_paid, model_id=run.model)
+        build_scratch_registry(
+            factory_root,
+            lane=task.lane,
+            model_id=run.model,
+            dest=reg,
+            allow_frontier=frontier,
+        )
         branch = (
             "wf-bench/"
             + task.id
@@ -1018,6 +1045,7 @@ def execute_workflow_benchmark(
             slice_prefix=BENCHMARK_SLICE_PREFIX,
             use_ledger=False,
             slice_extra="-a" + str(run.attempt),
+            allow_frontier=frontier,
         )
         overlay = overlay_paths_for_scoring(task)
         score_ok, _ = grade_task_deterministic(task, wt, overlay_paths=overlay)

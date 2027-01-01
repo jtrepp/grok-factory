@@ -265,6 +265,50 @@ def test_scratch_registry_included_models(tmp_path):
         dest = tmp_path / f"{model_id}.json"
         build_scratch_registry(ROOT, lane="build-infra", model_id=model_id, dest=dest)
         assert dest.is_file()
+        data = json.loads(dest.read_text(encoding="utf-8"))
+        assert data["lanes"]["build-infra"]["requires_approval"] is False
+
+
+def test_paid_scratch_registry_frontier_models(tmp_path):
+    from grok_factory.acceptance.registry_scratch import build_scratch_registry
+
+    for model_id in ("gpt-6.3-astra", "claude-opus-5.6"):
+        dest = tmp_path / f"{model_id}.json"
+        build_scratch_registry(
+            ROOT,
+            lane="build-infra",
+            model_id=model_id,
+            dest=dest,
+            allow_frontier=True,
+        )
+        data = json.loads(dest.read_text(encoding="utf-8"))
+        assert data["lanes"]["build-infra"]["primary"] == model_id
+        assert data["lanes"]["build-infra"]["requires_approval"] is True
+        route = registry.resolve_route(
+            "build-infra",
+            "M",
+            allow_frontier=True,
+            registry=data,
+        )
+        assert route["model"] == model_id
+        assert route["downgraded_from"] is None
+
+
+def test_paid_dry_run_includes_allow_frontier(tmp_path):
+    proc = _cli(
+        "--workflow-benchmark",
+        "--dry-run",
+        "--allow-paid",
+        "--new-candidate",
+        "gpt-6.3-astra",
+        "--force",
+        "--root",
+        str(ROOT),
+        "--results-dir",
+        str(tmp_path / "res"),
+    )
+    assert proc.returncode == 0
+    assert "--allow-frontier" in proc.stdout
 
 
 def test_paid_dry_run_plans_single_model(tmp_path):

@@ -43,6 +43,16 @@ def load_benchmark_policy(registry: dict[str, Any]) -> dict[str, Any]:
     return wf
 
 
+def paid_benchmark_allow_frontier(
+    registry: dict[str, Any],
+    *,
+    allow_paid: bool,
+    model_id: str,
+) -> bool:
+    """True when a paid workflow benchmark may route a frontier model with --allow-frontier."""
+    return bool(allow_paid and model_is_paid(registry, model_id))
+
+
 def resolve_benchmark_models(
     registry: dict[str, Any],
     policy: dict[str, Any],

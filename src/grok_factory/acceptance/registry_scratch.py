@@ -33,6 +33,7 @@ def build_scratch_registry(
     lane: str,
     model_id: str,
     dest: Path,
+    allow_frontier: bool = False,
 ) -> Path:
     data, _ = model_registry.load_valid_registry(root=factory_root)
     scratch = copy.deepcopy(data)
@@ -47,6 +48,12 @@ def build_scratch_registry(
     scratch["lanes"][lane]["primary"] = model_id
     capability = scratch["lanes"][lane].get("capability") or "build"
     model_entry = scratch["models"][model_id]
+    if model_entry.get("tier") == "frontier":
+        if not allow_frontier:
+            raise ValueError(
+                "frontier model " + model_id + " requires allow_frontier when building scratch registry"
+            )
+        scratch["lanes"][lane]["requires_approval"] = True
     if capability not in model_entry.get("capabilities", []):
         scratch["models"][model_id] = copy.deepcopy(model_entry)
         scratch["models"][model_id]["capabilities"] = list(model_entry.get("capabilities") or []) + [capability]
