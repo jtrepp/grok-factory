@@ -9,7 +9,6 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -489,22 +488,18 @@ def test_ledger_running_row_during_grok_then_finalized(minimal_external_repo, tm
     db = tmp_path / "runs.db"
     check_py = tmp_path / "check_running.py"
     check_py.write_text(
-        "import sqlite3, sys, time\n"
+        "import sqlite3, sys\n"
         "db = sys.argv[1]\n"
-        "for _ in range(50):\n"
-        "    row = sqlite3.connect(db).execute("
+        "row = sqlite3.connect('file:' + db + '?mode=ro', uri=True).execute("
         "'SELECT status FROM runs ORDER BY id DESC LIMIT 1').fetchone()\n"
-        "    if row and row[0] == 'running':\n"
-        "        print('saw-running')\n"
-        "        sys.exit(0)\n"
-        "    time.sleep(0.02)\n"
+        "if row and row[0] == 'running':\n"
+        "    print('saw-running')\n"
+        "    sys.exit(0)\n"
         "sys.exit(2)\n"
     )
     fake_bin = _fake_grok_script(
         tmp_path,
-        sys.executable + " " + str(check_py) + " " + str(db) + "\n"
-        "sleep 0.05\n"
-        "echo done",
+        sys.executable + " " + str(check_py) + " " + str(db) + "\necho done",
     )
     env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
     proc = subprocess.run(
@@ -670,24 +665,27 @@ def test_ledger_running_row_during_baseline_tests(minimal_external_repo, tmp_pat
     brief = tmp_path / "brief.md"
     brief.write_text("baseline\n")
     db = tmp_path / "runs.db"
-    test_cmd = sys.executable + " -c \"import time; time.sleep(0.35)\""
+    obs = tmp_path / "ledger_obs.jsonl"
+    snap = tmp_path / "snap_ledger.py"
+    snap.write_text(
+        "import json, sqlite3, sys\n"
+        "from pathlib import Path\n"
+        "db, out = sys.argv[1], Path(sys.argv[2])\n"
+        "conn = sqlite3.connect('file:' + db + '?mode=ro', uri=True)\n"
+        "rows = [\n"
+        "    {'status': r[0], 'heartbeat_at_utc': r[1]}\n"
+        "    for r in conn.execute(\n"
+        "        'SELECT status, heartbeat_at_utc FROM runs ORDER BY id'\n"
+        "    ).fetchall()\n"
+        "]\n"
+        "conn.close()\n"
+        "with out.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(rows) + '\\n')\n"
+    )
+    test_cmd = sys.executable + " " + str(snap) + " " + str(db) + " " + str(obs)
     fake_bin = _fake_grok_script(tmp_path, "echo ok")
     env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.setenv("GROK_FACTORY_PACER", "")
-    seen_running: list[bool] = []
-
-    def poll_running() -> None:
-        for _ in range(80):
-            if db.is_file():
-                with closing(sqlite3.connect(db)) as conn:
-                    row = conn.execute("SELECT status FROM runs ORDER BY id DESC LIMIT 1").fetchone()
-                if row and row[0] == ledger.RUN_STATUS_RUNNING:
-                    seen_running.append(True)
-                    return
-            time.sleep(0.02)
-
-    watcher = threading.Thread(target=poll_running, daemon=True)
-    watcher.start()
     proc = subprocess.run(
         [sys.executable, "-m", "grok_factory.factory", "run",
          "--repo", str(minimal_external_repo), "--branch", "cos/baseline-visible",
@@ -697,9 +695,17 @@ def test_ledger_running_row_during_baseline_tests(minimal_external_repo, tmp_pat
         cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
         capture_output=True, text=True, timeout=300,
     )
-    watcher.join(timeout=5)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert seen_running, "ledger row was not running during baseline tests"
+    lines = [ln for ln in obs.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2, "test-cmd should run before and after the build"
+    before_rows = json.loads(lines[0])
+    after_rows = json.loads(lines[1])
+    assert any(r["status"] == ledger.RUN_STATUS_RUNNING for r in before_rows), (
+        "ledger row was not running during baseline tests"
+    )
+    assert any(r["status"] == ledger.RUN_STATUS_RUNNING for r in after_rows), (
+        "ledger row was not running during post-build tests"
+    )
 
 
 def test_sigterm_terminates_runner_promptly(minimal_external_repo, tmp_path):
