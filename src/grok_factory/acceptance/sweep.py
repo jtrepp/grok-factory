@@ -238,7 +238,8 @@ def recommend_per_lane(
     sweep_results: dict[tuple[str, str, str], bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Cheapest arm that reaches the best pass+quality bar in each lane."""
-    sweep_results = sweep_results or {o.key: o.passed for o in outcomes}
+    if sweep_results is None:
+        sweep_results = {o.key: o.passed for o in outcomes}
     arms = planned_arms(models)
     rec: dict[str, dict[str, Any]] = {}
 
@@ -259,9 +260,8 @@ def recommend_per_lane(
             rec[lane] = {"model": None, "effort": None, "note": "no tasks in lane"}
             continue
         table = [_arm_stats(tasks, model, effort, outcomes, sweep_results) for model, effort in arms]
-        total = len(tasks)
-        full_pass = [r for r in table if r["tasks_passed"] == total and total > 0]
-        if not full_pass:
+        top_pass = max((r["tasks_passed"] for r in table), default=0)
+        if top_pass == 0:
             rec[lane] = {
                 "model": None,
                 "effort": None,
@@ -269,8 +269,7 @@ def recommend_per_lane(
                 "arm_table": table,
             }
             continue
-        top_pass = max(r["tasks_passed"] for r in table)
-        at_top = [r for r in full_pass if r["tasks_passed"] == top_pass]
+        at_top = [r for r in table if r["tasks_passed"] == top_pass]
         min_creep = min(r["scope_creep_files"] for r in at_top)
         at_quality = [r for r in at_top if r["scope_creep_files"] == min_creep]
         ranked = sorted(at_quality, key=cost_key)

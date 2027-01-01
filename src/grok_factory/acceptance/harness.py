@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from grok_factory import ledger as run_ledger
 from grok_factory import registry as model_registry
 from grok_factory.acceptance.registry_scratch import build_scratch_registry
 from grok_factory.acceptance.scoring import (
@@ -56,9 +57,9 @@ VERIFY_SERVED_SCRIPT = Path("/Users/jtrepp/grok_development/home-lab/scripts/ver
 DEFAULT_WORKTREES = Path("/Users/jtrepp/grok_wt/g5-acceptance")
 DEFAULT_RESULTS = Path(".grok-factory/grok5-acceptance")
 PER_RUN_METER_CAP = 2.0
-# Up to 42 replay arms (6 tasks × 7 model/effort arms when every high pass steps down).
-# Recent composer arms average ~0.08 meter points; high/max Grok arms cost more (~0.12–0.20).
-DEFAULT_BUDGET_PCT = 8.0
+# Up to ~42 replay arms (6 tasks × 7 model/effort arms when every high pass steps down).
+# ~0.08 pts/arm composer → ~3.4; generous high/max mix → ~5–6 worst case.
+DEFAULT_BUDGET_PCT = 5.0
 
 RunSubprocess = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -287,6 +288,42 @@ def run_factory_arm(
     return proc.returncode, meta
 
 
+def _load_simulate_fixture(path: Path) -> dict[tuple[str, str, str], bool]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    out: dict[tuple[str, str, str], bool] = {}
+    for key, val in raw.items():
+        parts = key.split("|")
+        if len(parts) == 3:
+            out[(parts[0], parts[1], parts[2])] = bool(val)
+    return out
+
+
+def _ledger_metrics_from_run(
+    db_path: Path | None,
+    run_log: dict[str, Any] | None,
+) -> tuple[float | None, float | None]:
+    """builder_sec and usage_delta from ledger row when runner JSON only has ledger.id."""
+    if not db_path or not isinstance(run_log, dict):
+        return None, None
+    ledger_meta = run_log.get("ledger")
+    if not isinstance(ledger_meta, dict):
+        return None, None
+    run_id = ledger_meta.get("id")
+    if not isinstance(run_id, int):
+        return None, None
+    row = run_ledger.read_run_row(db_path, run_id)
+    if not row:
+        return None, None
+    builder_sec = row.get("builder_sec")
+    bsec = float(builder_sec) if builder_sec is not None else None
+    before = row.get("usage_before_pct")
+    after = row.get("usage_after_pct")
+    usage_delta: float | None = None
+    if before is not None and after is not None:
+        usage_delta = float(after) - float(before)
+    return bsec, usage_delta
+
+
 def runner_command_line(
     factory_root: Path,
     registry_path: Path,
@@ -370,6 +407,11 @@ def execute_acceptance(
             sweep_results=planner.results,
         )
 
+    if dry_run and simulate is None:
+        default_fixture = factory_root / "tests" / "fixtures" / "grok5_sweep_simulate.json"
+        if default_fixture.is_file():
+            simulate = _load_simulate_fixture(default_fixture)
+
     if dry_run and simulate is not None:
         order = planner.simulate_all(simulate)
         for run in order:
@@ -421,34 +463,8 @@ def execute_acceptance(
         return EXIT_OK
 
     if dry_run:
-        while planner.pending():
-            run = planner.pending()[0]
-            task = task_by_id(run.task_id)
-            if not task:
-                planner.mark_complete(run, False)
-                continue
-            reg = registry_dir / f"{run.task_id}-{run.model}-{run.effort or 'x'}.json"
-            build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
-            wt = worktrees_dir / run.task_id / run.model
-            branch = "g5-dry/" + run.task_id + "/" + uuid.uuid4().hex[:8]
-            passed = True
-            outcomes.append(
-                RunOutcome(
-                    task_id=task.id,
-                    model=run.model,
-                    effort=run.effort,
-                    passed=passed,
-                    lane=task.lane,
-                    scope_creep_files=[],
-                    builder_sec=60.0,
-                    usage_delta=0.08,
-                )
-            )
-            log(run_stage_label(run) + ": " + runner_command_line(factory_root, reg, task, run, wt, branch))
-            planner.mark_complete(run, passed)
-        rec = _lane_rec()
-        _write_reports(results_dir, comparison, rec, dry_run=True, planner=planner, draft=_draft_lane_registry(rec))
-        return EXIT_OK
+        log("dry-run requires --simulate or the built-in fixture tests/fixtures/grok5_sweep_simulate.json")
+        return EXIT_USAGE
 
     go, pacer_detail = run_pacer_decide()
     if not go:
@@ -520,8 +536,10 @@ def execute_acceptance(
             cleanup_replay_worktree(task.repo, wt, branch)
             break
         build_ok = code == 0
-        passed = replay_test_verdict(score_ok=score_ok)
-        session_id = parse_session_id_from_run_log(meta.get("json") or {})
+        score_pass = replay_test_verdict(score_ok=score_ok)
+        run_json = meta.get("json") or {}
+        ledger_builder_sec, ledger_usage_delta = _ledger_metrics_from_run(db_path, run_json)
+        session_id = parse_session_id_from_run_log(run_json)
         if not session_id:
             session_id = find_newest_session(sessions_root, cwd=wt, model=run.model)
         served_ok = True
@@ -534,15 +552,19 @@ def execute_acceptance(
             )
             served_ok = v.returncode == 0
         tokens = parse_usage_json(sessions_root / session_id) if session_id else {}
+        usage_delta = ledger_usage_delta
+        if usage_delta is None and before is not None and after is not None:
+            usage_delta = after - before
+        final_pass = score_pass and served_ok
         outcome = RunOutcome(
             task_id=task.id,
             model=run.model,
             effort=run.effort,
-            passed=passed and served_ok,
+            passed=final_pass,
             lane=task.lane,
             scope_creep_files=creep,
-            builder_sec=(meta.get("json") or {}).get("builder_sec"),
-            usage_delta=(after - before) if before is not None and after is not None else None,
+            builder_sec=ledger_builder_sec,
+            usage_delta=usage_delta,
             review_rounds=0,
             tokens=tokens,
             build_ok=build_ok,
@@ -555,7 +577,7 @@ def execute_acceptance(
             "effort": run.effort or "",
             "stage": run_stage_label(run),
             "pass": outcome.passed,
-            "score_pass": passed,
+            "score_pass": score_pass,
             "build_ok": build_ok,
             "scope_creep_count": len(creep),
             "usage_delta": outcome.usage_delta,
@@ -564,7 +586,7 @@ def execute_acceptance(
             "served_verified": served_ok,
             "permission_mode": ACCEPTANCE_PERMISSION_MODE,
         })
-        planner.mark_complete(run, passed)
+        planner.mark_complete(run, final_pass)
         cleanup_replay_worktree(task.repo, wt, branch)
 
     sweep_finished = not planner.pending() and stop_reason is None

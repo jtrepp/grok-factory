@@ -378,6 +378,17 @@ class RunSession:
             return {"recorded": False, "db": str(self.path), "error": msg, "start_error": self.start_error}
 
 
+def read_run_row(path: Path, run_id: int) -> dict[str, Any] | None:
+    """Read-only fetch of one ledger row (acceptance harness metrics)."""
+    if run_id < 1:
+        return None
+    with closing(connect(Path(path))) as conn:
+        row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if row is None:
+        return None
+    return dict(row)
+
+
 def update_run(path: Path, run_id: int, **fields: Any) -> None:
     if run_id < 1:
         raise ValueError("run id must be >= 1")

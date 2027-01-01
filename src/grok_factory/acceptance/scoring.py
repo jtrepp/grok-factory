@@ -22,6 +22,15 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def is_test_overlay_path(path: str) -> bool:
+    """Only test paths may be overlaid from merge; production scripts stay on the worktree build."""
+    norm = path.replace("\\", "/").lstrip("./")
+    if norm.startswith("tests/") or "/tests/" in "/" + norm:
+        return True
+    name = norm.rsplit("/", 1)[-1]
+    return name.startswith("test_") and (name.endswith(".py") or name.endswith(".mjs"))
+
+
 def paths_from_score_commands(commands: tuple[str, ...]) -> list[str]:
     """Extract file paths referenced by pytest/npm score commands."""
     paths: list[str] = []
@@ -52,15 +61,16 @@ def overlay_paths_for_scoring(task: AcceptanceTask) -> list[str]:
     changed = merge_changed_paths(task)
     picked: set[str] = set()
     for path in changed:
+        if not is_test_overlay_path(path):
+            continue
         if path in hints:
             picked.add(path)
             continue
-        if "test" in path.lower() or path.endswith(".mjs"):
-            if any(h in path or path.endswith(h.split("/")[-1]) for h in hints):
-                picked.add(path)
-            elif path.startswith("scripts/tests/") or path.startswith("home-lab/scripts/tests/"):
-                picked.add(path)
+        if any(h in path or path.endswith(h.split("/")[-1]) for h in hints):
+            picked.add(path)
     for h in hints:
+        if not is_test_overlay_path(h):
+            continue
         if (task.repo / h).exists() or any(p.endswith(h) for p in changed):
             picked.add(h)
     return sorted(picked)

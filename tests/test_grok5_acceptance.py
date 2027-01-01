@@ -18,10 +18,13 @@ from grok_factory.acceptance.registry_scratch import build_scratch_registry
 from grok_factory.acceptance.scoring import (
     checkout_paths_from_merge,
     find_newest_session,
+    is_test_overlay_path,
     overlay_paths_for_scoring,
     parse_pacer_unified_go,
     run_score_commands,
+    verify_scoring_in_worktree,
 )
+from grok_factory import ledger as run_ledger
 from grok_factory.acceptance.sweep import (
     ACCEPTANCE_PERMISSION_MODE,
     BUILDER_TEST_CMD,
@@ -212,7 +215,7 @@ def test_replay_verdict_ignores_runner_exit():
     assert replay_test_verdict(score_ok=False) is False
 
 
-def test_recommend_per_lane_needs_lane_wide_passes():
+def test_recommend_per_lane_top_partial_pass():
     lane_tasks = {"build-infra": ["a", "b"]}
     models = {"grok-5-beta": ["high"], "composer-2.5": None}
     outcomes = [
@@ -226,7 +229,20 @@ def test_recommend_per_lane_needs_lane_wide_passes():
         models=models,
         sweep_results=sweep,
     )
-    assert rec["build-infra"]["model"] is None
+    assert rec["build-infra"]["model"] == "grok-5-beta"
+    assert rec["build-infra"]["tasks_passed"] == 1
+    assert rec["build-infra"]["tasks_total"] == 2
+
+    rec_none = recommend_per_lane(
+        outcomes,
+        lanes=["build-infra"],
+        lane_tasks=lane_tasks,
+        models=models,
+        sweep_results={},
+    )
+    assert rec_none["build-infra"]["model"] is None
+    assert rec_none["build-infra"]["note"] == "no passing replay arm"
+
     sweep[("b", "grok-5-beta", "high")] = True
     outcomes.append(RunOutcome("b", "grok-5-beta", "high", True, lane="build-infra", scope_creep_files=[]))
     rec2 = recommend_per_lane(
@@ -237,6 +253,7 @@ def test_recommend_per_lane_needs_lane_wide_passes():
         sweep_results=sweep,
     )
     assert rec2["build-infra"]["model"] == "grok-5-beta"
+    assert rec2["build-infra"]["tasks_passed"] == 2
 
 
 def test_score_missing_file_fails(tmp_path):
@@ -336,4 +353,62 @@ def test_dry_run_does_not_touch_live_ledger(tmp_path, monkeypatch):
 
 def test_budget_stop_constant():
     assert harness.PER_RUN_METER_CAP == 2.0
-    assert harness.DEFAULT_BUDGET_PCT == 8.0
+    assert harness.DEFAULT_BUDGET_PCT == 5.0
+
+
+def test_gd1678_overlay_excludes_production_script():
+    task = next(t for t in ACCEPTANCE_TASKS if t.id == "gd1678")
+    overlay = overlay_paths_for_scoring(task)
+    assert "scripts/mini_runbook_check.py" not in overlay
+    assert not is_test_overlay_path("scripts/mini_runbook_check.py")
+    assert any("test_surprise_reset_origin_ci" in p for p in overlay)
+
+
+@pytest.mark.parametrize("task_id", [t.id for t in ACCEPTANCE_TASKS])
+def test_overlay_paths_are_tests_only(task_id):
+    task = next(t for t in ACCEPTANCE_TASKS if t.id == task_id)
+    if not task.repo.is_dir():
+        pytest.skip("task repo not present")
+    for path in overlay_paths_for_scoring(task):
+        assert is_test_overlay_path(path), path
+
+
+@pytest.mark.parametrize("task_id", [t.id for t in ACCEPTANCE_TASKS])
+def test_scoring_verify_merge_passes_base_fails(task_id, tmp_path):
+    task = next(t for t in ACCEPTANCE_TASKS if t.id == task_id)
+    if not task.repo.is_dir():
+        pytest.skip("task repo not present")
+    report = verify_scoring_in_worktree(task, tmp_path / "verify-wt")
+    if report.get("error"):
+        pytest.skip(report["error"])
+    assert report["merge_pass"] is True, report
+    assert report["base_pass_after_overlay"] is False, report
+
+
+def test_ledger_metrics_from_run_json(tmp_path):
+    db = tmp_path / "runs.db"
+    run_id = run_ledger.record_run(
+        db,
+        model_id="grok-5-beta",
+        holdout_passed=True,
+        builder_sec=42.5,
+        usage_before_pct=10.0,
+        usage_after_pct=10.12,
+    )
+    bsec, usage = harness._ledger_metrics_from_run(db, {"ledger": {"id": run_id}})
+    assert bsec == 42.5
+    assert usage == pytest.approx(0.12)
+
+
+def test_dry_run_default_fixture_without_explicit_simulate(tmp_path):
+    results = tmp_path / "results"
+    code = harness.execute_acceptance(
+        factory_root=ROOT,
+        results_dir=results,
+        worktrees_dir=tmp_path / "wt",
+        dry_run=True,
+        simulate=None,
+    )
+    assert code == 0
+    sweep = json.loads((results / "comparison.json").read_text(encoding="utf-8"))["sweep_results"]
+    assert "gd1700|grok-5-beta|max" in sweep

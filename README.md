@@ -393,17 +393,19 @@ python3 scripts/grok5_acceptance.py --dry-run --candidate grok-4.7 \
 ```
 
 Dry-run the full **grok-5-beta** staged plan (no `--candidate`; does not
-require the model to be installed):
+require the model to be installed). A plain `--dry-run` loads the built-in
+fixture `tests/fixtures/grok5_sweep_simulate.json` automatically; override
+with `--simulate` when needed:
 
 ```bash
-python3 scripts/grok5_acceptance.py --dry-run \
-  --simulate tests/fixtures/grok5_sweep_simulate.json
+python3 scripts/grok5_acceptance.py --dry-run
 ```
 
-Defaults: `--budget-pct 8` weekly meter points for the whole harness (up to
-42 replay arms at ~6 tasks × 7 arms when every high pass steps down; recent
-composer arms average ~0.08 meter points and high/max Grok arms cost more, so
-8 points covers a full sweep with modest headroom without funding a runaway),
+Defaults: `--budget-pct 5` weekly meter points for the whole harness (up to
+~42 replay arms at 6 tasks × 7 model/effort arms when every high pass steps
+down; at the recent composer average of ~0.08 points per arm that is ~3.4
+points, and with Grok 5 max runs costing roughly 2.3× high a generous worst
+case is ~5–6 points, so 5 points caps a full sweep without funding a runaway),
 and a **2 point** per-run stop if a single replay moves the meter more than
 that. Replays use `--permission-mode bypassPermissions` (same as real build
 slices).
