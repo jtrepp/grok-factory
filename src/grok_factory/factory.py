@@ -351,8 +351,20 @@ def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None =
     if res["exit"] != 0:
         return finish("failed: worktree", EXIT_FAILED)
 
-    build_cmd = ["grok", "-p", builder_prompt(plan["spec"], sl), "-m", route["model"], "--cwd", str(worktree),
-                 "--permission-mode", "acceptEdits", "--deny", "Edit(holdouts/**)", "--output-format", "json"]
+    from grok_factory import external
+
+    lane = lane_for_slice(sl)
+    effort, supports = model_registry.grok_effort_for_model(
+        route["model"], lane, sl["size"], root=root, fallback_effort=str(route.get("effort", "medium")),
+    )
+    build_cmd = external.build_grok_command(
+        prompt=builder_prompt(plan["spec"], sl),
+        model=route["model"],
+        effort=effort,
+        cwd=worktree,
+        supports_effort=supports,
+        deny=["Edit(holdouts/**)"],
+    )
     res = _run(build_cmd, cwd=worktree, timeout=3600)
     log["stages"].append({"stage": "build", "exit": res["exit"], "output": _tail(res["stdout"] + res["stderr"], 5)})
 
@@ -402,9 +414,21 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("--model", default="", help="model that produced the code under test (for the ledger)")
     p_verify.add_argument("--lane", default="build", help="lane to record (default: build)")
     p_verify.add_argument("--effort", default="", help="effort level to record")
-    p_run = sub.add_parser("run", help="run one slice through the factory stages")
-    p_run.add_argument("--spec", type=Path, required=True)
-    p_run.add_argument("--slice", required=True)
+    p_run = sub.add_parser("run", help="run one spec slice or an external-repo build slice")
+    run_mode = p_run.add_mutually_exclusive_group(required=True)
+    run_mode.add_argument("--spec", type=Path, help="factory spec with ### Slice headings")
+    run_mode.add_argument("--repo", type=Path, help="external git checkout for a standalone slice")
+    p_run.add_argument(
+        "--slice",
+        help="slice id for --spec, or ledger slice name for --repo (default: branch name)",
+    )
+    p_run.add_argument("--branch", help="git branch in --repo (created from HEAD if missing)")
+    p_run.add_argument("--lane", help="registry lane when using --repo (e.g. ui, build)")
+    p_run.add_argument("--size", choices=model_registry.SIZES, help="slice size S, M or L for --repo")
+    p_run.add_argument("--brief", type=Path, help="prompt file for --repo")
+    p_run.add_argument("--test-cmd", default="", help="shell command to run before and after the build")
+    p_run.add_argument("--allow-frontier", action="store_true", help="allow frontier models for --repo")
+    p_run.add_argument("--effort", default="", help="override registry effort (external run)")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("--ledger", action="store_true",
@@ -509,6 +533,55 @@ def main(argv: list[str] | None = None) -> int:
                 return holdouts.EXIT_MANIFEST
         return EXIT_OK if result["ok"] else EXIT_FAILED
 
+    if args.repo is not None:
+        missing = [name for name, val in (
+            ("--branch", args.branch), ("--lane", args.lane), ("--size", args.size), ("--brief", args.brief),
+        ) if not val]
+        if missing:
+            print("external run requires: " + ", ".join(missing), file=sys.stderr)
+            return EXIT_USAGE
+        from grok_factory import external
+
+        log, code = external.run_external_repo(
+            repo=args.repo,
+            branch=args.branch,
+            lane=args.lane,
+            size=args.size,
+            brief=args.brief,
+            slice_id=args.slice or "",
+            test_cmd=args.test_cmd or None,
+            dry_run=args.dry_run,
+            allow_frontier=args.allow_frontier,
+            effort_override=args.effort,
+            factory_root=root,
+            db=args.db,
+        )
+        if args.json:
+            print(json.dumps(log, indent=2))
+        elif log.get("error"):
+            print(log["error"], file=sys.stderr)
+        else:
+            route = log.get("route") or {}
+            effort = route.get("effort") or "(none)"
+            print("repo: " + log["repo"])
+            print("branch: " + log["branch"])
+            print("model: " + route.get("model", "?") + "  effort=" + effort)
+            print("reason: " + route.get("reason", ""))
+            print("ledger: " + log["ledger_db"])
+            print("grok: " + " ".join(shlex.quote(p) for p in log["grok_cmd"]))
+            if args.dry_run:
+                print("status: dry-run (no git or grok commands run)")
+            else:
+                print("status: " + log.get("status", "done"))
+                if log.get("ledger"):
+                    led = log["ledger"]
+                    if led.get("recorded"):
+                        print("ledger: recorded run " + str(led["id"]))
+        return code
+
+    if not args.slice:
+        print("run with --spec requires --slice", file=sys.stderr)
+        return EXIT_USAGE
     if not args.spec.is_file():
         print("spec not found: " + str(args.spec), file=sys.stderr)
         return EXIT_USAGE

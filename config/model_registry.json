@@ -31,11 +31,8 @@
         "review",
         "triage"
       ],
-      "effort_levels": [
-        "low",
-        "medium",
-        "high"
-      ],
+      "supports_effort": false,
+      "effort_levels": [],
       "requires_approval": false,
       "guardrails": [],
       "cost_per_slice_usd_est": 0,

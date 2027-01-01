@@ -98,10 +98,11 @@ def test_resolve_included_lanes_and_effort_by_size():
     build = registry.resolve_route("build", "S", registry=data)
     assert build["model"] == "composer-2.5"
     assert build["tier"] == "included"
-    assert build["effort"] == "low"
+    assert build["effort"] == ""
+    assert build["supports_effort"] is False
     assert build["needs_approval"] is False
     assert build["fallback"] == "grok-4.7"
-    assert registry.resolve_route("build", "L", registry=data)["effort"] == "high"
+    assert registry.resolve_route("spec", "L", registry=data)["effort"] == "high"
     spec = registry.resolve_route("spec", "M", registry=data)
     assert spec["model"] == "grok-4.7"
 
@@ -201,9 +202,7 @@ def test_ledger_schema_insert_and_validation(tmp_path):
         cols = [r[1] for r in conn.execute("PRAGMA table_info(runs)")]
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         row = conn.execute("SELECT recorded_at_utc, holdout_passed, model_id FROM runs").fetchone()
-    assert cols == ["id", "recorded_at_utc", "spec_name", "slice_id", "lane", "size", "model_id", "effort",
-                    "holdout_passed", "scenarios_passed", "scenarios_total", "retries", "duration_sec",
-                    "estimated_cost_usd", "notes"]
+    assert "repo" in cols and "pr_url" in cols and "usage_before_pct" in cols
     assert version == ledger.SCHEMA_VERSION
     assert row[0].endswith("Z") and row[1] == 1 and row[2] == "grok-4.7"
     with pytest.raises(ValueError):

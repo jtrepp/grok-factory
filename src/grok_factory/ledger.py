@@ -22,9 +22,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from grok_factory.paths import find_root
+from grok_factory.paths import factory_main_root, find_root
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# Columns added in schema v2 (idempotent migration via ALTER TABLE).
+MIGRATION_V2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("repo", "TEXT NOT NULL DEFAULT ''"),
+    ("started_at_utc", "TEXT"),
+    ("ended_at_utc", "TEXT"),
+    ("builder_sec", "REAL"),
+    ("usage_before_pct", "REAL"),
+    ("usage_after_pct", "REAL"),
+    ("tests_before", "TEXT NOT NULL DEFAULT ''"),
+    ("tests_after", "TEXT NOT NULL DEFAULT ''"),
+    ("pr_url", "TEXT NOT NULL DEFAULT ''"),
+    ("merge_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("retro_path", "TEXT NOT NULL DEFAULT ''"),
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -42,10 +57,26 @@ CREATE TABLE IF NOT EXISTS runs (
     retries INTEGER NOT NULL DEFAULT 0,
     duration_sec REAL,
     estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
-    notes TEXT NOT NULL DEFAULT ''
+    notes TEXT NOT NULL DEFAULT '',
+    repo TEXT NOT NULL DEFAULT '',
+    started_at_utc TEXT,
+    ended_at_utc TEXT,
+    builder_sec REAL,
+    usage_before_pct REAL,
+    usage_after_pct REAL,
+    tests_before TEXT NOT NULL DEFAULT '',
+    tests_after TEXT NOT NULL DEFAULT '',
+    pr_url TEXT NOT NULL DEFAULT '',
+    merge_sha TEXT NOT NULL DEFAULT '',
+    retro_path TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS runs_model_lane ON runs (model_id, lane);
 """
+
+UPDATABLE_COLUMNS = frozenset({
+    "pr_url", "merge_sha", "retries", "retro_path", "tests_after",
+    "holdout_passed", "notes", "ended_at_utc",
+})
 
 
 def db_path(explicit: Path | str | None = None, root: Path | None = None) -> Path:
@@ -54,12 +85,25 @@ def db_path(explicit: Path | str | None = None, root: Path | None = None) -> Pat
     env = os.environ.get("GROK_FACTORY_LEDGER_DB")
     if env:
         return Path(env).expanduser()
-    return (root or find_root()) / ".grok-factory" / "runs.db"
+    return factory_main_root(root) / ".grok-factory" / "runs.db"
 
 
 def ledger_enabled(flag: bool = False) -> bool:
     """Automatic logging is opt-in: --ledger on run/verify, or GROK_FACTORY_LEDGER=1."""
     return bool(flag) or os.environ.get("GROK_FACTORY_LEDGER", "").strip() == "1"
+
+
+def _table_columns(conn: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    """Add v2 columns to an existing database without altering existing values."""
+    existing = _table_columns(conn)
+    for name, typedef in MIGRATION_V2_COLUMNS:
+        if name not in existing:
+            conn.execute("ALTER TABLE runs ADD COLUMN " + name + " " + typedef)
+    conn.execute("PRAGMA user_version = " + str(SCHEMA_VERSION))
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -69,7 +113,7 @@ def connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
-    conn.execute("PRAGMA user_version = " + str(SCHEMA_VERSION))
+    migrate_schema(conn)
     conn.commit()
     return conn
 
@@ -83,11 +127,22 @@ def record_run(
     size: str = "",
     spec_name: str = "",
     slice_id: str = "",
+    repo: str = "",
     effort: str = "",
     scenarios_passed: int = 0,
     scenarios_total: int = 0,
     retries: int = 0,
     duration_sec: float | None = None,
+    builder_sec: float | None = None,
+    started_at_utc: str | None = None,
+    ended_at_utc: str | None = None,
+    usage_before_pct: float | None = None,
+    usage_after_pct: float | None = None,
+    tests_before: str = "",
+    tests_after: str = "",
+    pr_url: str = "",
+    merge_sha: str = "",
+    retro_path: str = "",
     estimated_cost_usd: float = 0.0,
     notes: str = "",
     recorded_at_utc: str | None = None,
@@ -98,17 +153,47 @@ def record_run(
         raise ValueError("scenarios_passed must be between 0 and scenarios_total")
     if retries < 0:
         raise ValueError("retries must be >= 0")
-    stamp = recorded_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamp = recorded_at_utc or ended_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    bsec = builder_sec if builder_sec is not None else duration_sec
     with closing(connect(Path(path))) as conn, conn:
         cur = conn.execute(
             "INSERT INTO runs (recorded_at_utc, spec_name, slice_id, lane, size, model_id, effort,"
             " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
-            " estimated_cost_usd, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " estimated_cost_usd, notes, repo, started_at_utc, ended_at_utc, builder_sec,"
+            " usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (stamp, spec_name, str(slice_id), lane, size, model_id, effort, 1 if holdout_passed else 0,
              int(scenarios_passed), int(scenarios_total), int(retries), duration_sec,
-             float(estimated_cost_usd or 0.0), notes),
+             float(estimated_cost_usd or 0.0), notes, repo, started_at_utc, ended_at_utc, bsec,
+             usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path),
         )
         return int(cur.lastrowid)
+
+
+def update_run(path: Path, run_id: int, **fields: Any) -> None:
+    if run_id < 1:
+        raise ValueError("run id must be >= 1")
+    unknown = set(fields) - UPDATABLE_COLUMNS
+    if unknown:
+        raise ValueError("unknown update fields: " + ", ".join(sorted(unknown)))
+    if not fields:
+        raise ValueError("no fields to update")
+    if "retries" in fields and int(fields["retries"]) < 0:
+        raise ValueError("retries must be >= 0")
+    if "pr_url" in fields and fields["pr_url"] and not str(fields["pr_url"]).startswith("http"):
+        raise ValueError("pr_url must be an http(s) URL")
+    if "merge_sha" in fields and fields["merge_sha"]:
+        sha = str(fields["merge_sha"])
+        if len(sha) < 7 or not all(c in "0123456789abcdef" for c in sha.lower()):
+            raise ValueError("merge_sha must be a git commit hash")
+    if "holdout_passed" in fields:
+        fields["holdout_passed"] = 1 if fields["holdout_passed"] else 0
+    sets = ", ".join(key + " = ?" for key in fields)
+    values = list(fields.values()) + [run_id]
+    with closing(connect(Path(path))) as conn, conn:
+        cur = conn.execute("UPDATE runs SET " + sets + " WHERE id = ?", values)
+        if cur.rowcount == 0:
+            raise ValueError("no run with id " + str(run_id))
 
 
 def promotion_check(row: dict[str, Any], policy: dict[str, Any] | None) -> tuple[bool | None, list[str]]:
@@ -178,3 +263,31 @@ def scenario_counts(report: dict[str, Any]) -> tuple[int, int]:
                 total += 1
                 passed += row[key].get("status") == "pass"
     return passed, total
+
+
+def create_v1_database(path: Path) -> None:
+    """Create a schema-v1 database (for migration tests only)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(path))) as conn:
+        conn.executescript("""
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at_utc TEXT NOT NULL,
+    spec_name TEXT NOT NULL DEFAULT '',
+    slice_id TEXT NOT NULL DEFAULT '',
+    lane TEXT NOT NULL DEFAULT '',
+    size TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
+    holdout_passed INTEGER NOT NULL CHECK (holdout_passed IN (0, 1)),
+    scenarios_passed INTEGER NOT NULL DEFAULT 0,
+    scenarios_total INTEGER NOT NULL DEFAULT 0,
+    retries INTEGER NOT NULL DEFAULT 0,
+    duration_sec REAL,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    notes TEXT NOT NULL DEFAULT ''
+);
+PRAGMA user_version = 1;
+""")
+        conn.commit()
