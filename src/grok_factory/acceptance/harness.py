@@ -18,16 +18,36 @@ from typing import Any, Callable
 from grok_factory import ledger as run_ledger
 from grok_factory import registry as model_registry
 from grok_factory.acceptance.registry_scratch import build_scratch_registry
+from grok_factory.acceptance.benchmark import (
+    BENCHMARK_SLICE_PREFIX,
+    DEFAULT_RESULTS as BENCHMARK_DEFAULT_RESULTS,
+    PAID_COST_CAP_USD,
+    BenchmarkRun,
+    WorkflowBenchmarkPlanner,
+    cooldown_blocks_rerun,
+    cooldown_days,
+    effort_for_model,
+    format_results_table,
+    included_models,
+    load_benchmark_policy,
+    model_is_paid,
+    plan_lines,
+    validate_tasks_table,
+)
 from grok_factory.acceptance.scoring import (
+    acceptance_task_scoring_prereqs,
     checkout_paths_from_merge,
     find_newest_session,
+    grade_task_deterministic,
     overlay_paths_for_scoring,
     parse_pacer_unified_go,
     parse_session_id_from_run_log,
     parse_usage_json,
     run_score_commands,
     scope_creep_files,
+    verify_scoring_in_worktree,
 )
+from grok_factory.acceptance.tasks import BENCHMARK_TASKS
 from grok_factory.acceptance.sweep import (
     ACCEPTANCE_PERMISSION_MODE,
     BUILDER_TEST_CMD,
@@ -279,8 +299,19 @@ def run_factory_arm(
     *,
     dry_run: bool,
     db_path: Path | None,
+    slice_prefix: str = "grok5-accept-",
+    use_ledger: bool = True,
+    slice_extra: str = "",
 ) -> tuple[int, dict[str, Any]]:
     brief = task.brief_path_for(factory_root)
+    slice_id = (
+        slice_prefix
+        + task.id
+        + "-"
+        + run.model.replace(".", "-")
+        + (("-" + run.effort) if run.effort else "")
+        + slice_extra
+    )
     cmd = [
         sys.executable,
         "-m",
@@ -296,23 +327,20 @@ def run_factory_arm(
         task.size,
         "--brief",
         str(brief),
-        "--ledger",
         "--slice",
-        "grok5-accept-"
-        + task.id
-        + "-"
-        + run.model
-        + (("-" + run.effort) if run.effort else ""),
+        slice_id,
         "--test-cmd",
         BUILDER_TEST_CMD,
         "--permission-mode",
         ACCEPTANCE_PERMISSION_MODE,
     ]
+    if use_ledger:
+        cmd.append("--ledger")
     if run.effort:
         cmd.extend(["--effort", run.effort])
     if dry_run:
         cmd.append("--dry-run")
-    if db_path:
+    if db_path and use_ledger:
         cmd.extend(["--db", str(db_path)])
     env = dict(os.environ)
     env["GROK_FACTORY_REGISTRY"] = str(registry_path)
@@ -371,8 +399,20 @@ def runner_command_line(
     run: PlannedRun,
     worktree: Path,
     branch: str,
+    *,
+    slice_prefix: str = "grok5-accept-",
+    use_ledger: bool = True,
+    slice_extra: str = "",
 ) -> str:
     brief = task.brief_path_for(factory_root)
+    slice_id = (
+        slice_prefix
+        + task.id
+        + "-"
+        + run.model.replace(".", "-")
+        + (("-" + run.effort) if run.effort else "")
+        + slice_extra
+    )
     cmd: list[str] = [
         sys.executable,
         "-m",
@@ -393,13 +433,10 @@ def runner_command_line(
         "--permission-mode",
         ACCEPTANCE_PERMISSION_MODE,
         "--slice",
-        "grok5-accept-"
-        + task.id
-        + "-"
-        + run.model
-        + (("-" + run.effort) if run.effort else ""),
-        "--ledger",
+        slice_id,
     ]
+    if use_ledger:
+        cmd.append("--ledger")
     if run.effort:
         cmd.extend(["--effort", run.effort])
     env = (
@@ -574,8 +611,9 @@ def execute_acceptance(
             factory_root, reg, task, run, wt, branch, dry_run=False, db_path=db_path,
         )
         overlay = overlay_paths_for_scoring(task)
-        checkout_paths_from_merge(wt, task.repo, task.merge_commit, overlay)
-        score_ok, score_out = run_score_commands(task.score_commands, wt)
+        score_ok, score_out = grade_task_deterministic(
+            task, wt, overlay_paths=overlay,
+        )
         creep = scope_creep_files(task, wt)
         after = read_meter_pct(grok_bin)
         if before is not None and after is not None and after - before > PER_RUN_METER_CAP:
@@ -760,8 +798,267 @@ def _write_reports(
     (results_dir / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def validate_benchmark_tasks(worktrees_dir: Path, *, quiet: bool = False) -> int:
+    reports: list[dict[str, Any]] = []
+    for task in BENCHMARK_TASKS:
+        if reason := acceptance_task_scoring_prereqs(task):
+            reports.append({
+                "task_id": task.id,
+                "task_type": task.benchmark_type,
+                "merge_pass": None,
+                "base_pass_after_overlay": None,
+                "lint_note": "skip: " + reason,
+            })
+            continue
+        report = verify_scoring_in_worktree(task, worktrees_dir)
+        reports.append({
+            "task_id": task.id,
+            "task_type": task.benchmark_type,
+            "merge_pass": report.get("merge_pass"),
+            "base_pass_after_overlay": report.get("base_pass_after_overlay"),
+            "lint_note": "ruff F821 on merge diff",
+            "error": report.get("error"),
+        })
+    table = validate_tasks_table(reports)
+    if not quiet:
+        print(table)
+    ok = all(
+        r.get("merge_pass") and r.get("base_pass_after_overlay") is False
+        for r in reports
+        if r.get("merge_pass") is not None
+    )
+    return EXIT_OK if ok else EXIT_FAILED
+
+
+def print_benchmark_table(db_path: Path) -> int:
+    rows = run_ledger.benchmark_summary_by_model(db_path)
+    if not rows:
+        print("no workflow benchmark rows in " + str(db_path))
+        return EXIT_OK
+    print(format_results_table(rows))
+    return EXIT_OK
+
+
+def _benchmark_planned_run_line(
+    factory_root: Path,
+    registry_path: Path,
+    task: AcceptanceTask,
+    run: BenchmarkRun,
+    worktree: Path,
+    branch: str,
+) -> str:
+    planned = PlannedRun(run.task_id, run.model, run.effort)
+    return runner_command_line(
+        factory_root,
+        registry_path,
+        task,
+        planned,
+        worktree,
+        branch,
+        slice_prefix=BENCHMARK_SLICE_PREFIX,
+        use_ledger=False,
+        slice_extra="-a" + str(run.attempt),
+    )
+
+
+def execute_workflow_benchmark(
+    *,
+    factory_root: Path,
+    results_dir: Path,
+    worktrees_dir: Path,
+    dry_run: bool = False,
+    force: bool = False,
+    allow_paid: bool = False,
+    new_candidate: str | None = None,
+    models: list[str] | None = None,
+    grok_bin: str = "grok",
+    quiet: bool = False,
+    db_path: Path | None = None,
+) -> int:
+    try:
+        reg_data, reg_path = model_registry.load_valid_registry(root=factory_root)
+    except model_registry.RegistryError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_FAILED
+
+    policy = load_benchmark_policy(reg_data)
+    model_list = list(models or included_models(policy))
+    efforts = {mid: effort_for_model(reg_data, mid, policy) for mid in model_list}
+
+    def log(msg: str) -> None:
+        if not quiet:
+            print(msg)
+
+    db = db_path or (factory_root / ".grok-factory" / "runs.db")
+    registry_dir = results_dir / "scratch-registries"
+    tasks = list(BENCHMARK_TASKS)
+    task_ids = [t.id for t in tasks]
+
+    for mid in model_list:
+        if model_is_paid(reg_data, mid) and not allow_paid:
+            log(f"refusing paid model {mid} (pass --allow-paid to benchmark frontier/paid candidates)")
+            return EXIT_USAGE
+        cd = cooldown_days(policy)
+        if msg := cooldown_blocks_rerun(
+            db, mid, force=force, new_candidate=new_candidate, days=cd,
+        ):
+            log("skip: " + msg)
+            return EXIT_ALREADY_DONE
+
+    planner = WorkflowBenchmarkPlanner(task_ids, model_list, efforts)
+    all_runs = planner.pending()
+    cap = float(policy.get("paid_cost_cap_usd", PAID_COST_CAP_USD))
+
+    def planned_line(task: AcceptanceTask, run: BenchmarkRun) -> str:
+        return _benchmark_planned_run_line(
+            factory_root,
+            reg_path,
+            task,
+            run,
+            worktrees_dir / "dry-run" / run.task_id / run.model,
+            "wf-bench/" + run.task_id + "/" + uuid.uuid4().hex[:8],
+        )
+
+    if dry_run:
+        plan_buf: list[str] = []
+        def log_plan(msg: str) -> None:
+            plan_buf.append(msg)
+            log(msg)
+
+        log_plan(f"workflow benchmark plan: {len(model_list)} models × {len(task_ids)} tasks")
+        log_plan(f"pinned effort: {policy.get('pinned_effort', 'high')} (composer has no effort flag)")
+        log_plan("grok CLI: no --temperature flag (only effort/permission/model flags are pinned)")
+        for line in plan_lines(
+            all_runs,
+            factory_root=factory_root,
+            registry_path=reg_path,
+            task_lookup=task_by_id,
+            line_for_run=planned_line,
+        ):
+            log_plan(line)
+        log_plan(
+            "after attempt 1: optional attempt 2 for models within "
+            + str(policy.get("retry_within_points_of_leader", 10))
+            + " points of leader (failed tasks only)"
+        )
+        results_dir.mkdir(parents=True, exist_ok=True)
+        (results_dir / "plan.txt").write_text("\n".join(plan_buf) + "\n", encoding="utf-8")
+        return EXIT_OK
+
+    go, pacer_detail = run_pacer_decide()
+    if not go:
+        log("pacer NO-GO: " + pacer_detail)
+        return EXIT_PACER_NOGO
+
+    sessions_root = Path.home() / ".grok" / "agent-host" / "sessions"
+    attempt1_complete = False
+
+    while planner.pending():
+        run = planner.pending()[0]
+        task = task_by_id(run.task_id)
+        if not task:
+            planner.mark_complete(run, False)
+            continue
+
+        if allow_paid and model_is_paid(reg_data, run.model):
+            if run_ledger.benchmark_model_cost_sum(db, run.model) >= cap:
+                log(f"paid cost cap ${cap:.2f} reached for {run.model}; skipping remaining tasks")
+                planner.mark_complete(run, False)
+                while planner.pending() and planner.pending()[0].model == run.model:
+                    planner.mark_complete(planner.pending()[0], False)
+                continue
+
+        before = read_meter_pct(grok_bin)
+        reg = registry_dir / f"{run.task_id}-{run.model}-a{run.attempt}.json"
+        build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
+        branch = (
+            "wf-bench/"
+            + task.id
+            + "/"
+            + run.model.replace(".", "-")
+            + "/a"
+            + str(run.attempt)
+            + "/"
+            + uuid.uuid4().hex[:8]
+        )
+        wt = worktrees_dir / task.id / run.model / ("a" + str(run.attempt))
+        err = create_worktree(task.repo, task.base_commit, wt, branch)
+        if err:
+            log("worktree: " + err)
+            planner.mark_complete(run, False)
+            continue
+
+        started = time.time()
+        planned = PlannedRun(run.task_id, run.model, run.effort)
+        code, meta = run_factory_arm(
+            factory_root,
+            reg,
+            task,
+            planned,
+            wt,
+            branch,
+            dry_run=False,
+            db_path=None,
+            slice_prefix=BENCHMARK_SLICE_PREFIX,
+            use_ledger=False,
+            slice_extra="-a" + str(run.attempt),
+        )
+        overlay = overlay_paths_for_scoring(task)
+        score_ok, _ = grade_task_deterministic(task, wt, overlay_paths=overlay)
+        after = read_meter_pct(grok_bin)
+        build_ok = code == 0
+        final_pass = replay_test_verdict(score_ok=score_ok)
+        run_json = meta.get("json") or {}
+        session_id = parse_session_id_from_run_log(run_json)
+        if not session_id:
+            session_id = find_newest_session(sessions_root, cwd=wt, model=run.model)
+        tokens = parse_usage_json(sessions_root / session_id) if session_id else {}
+        builder_min = (time.time() - started) / 60.0
+        usage_delta: float | None = None
+        if before is not None and after is not None:
+            usage_delta = after - before
+        cost_usd = 0.0
+        if allow_paid and model_is_paid(reg_data, run.model):
+            est = float(reg_data.get("models", {}).get(run.model, {}).get("cost_per_slice_usd_est", 0.0))
+            cost_usd = est
+
+        run_ledger.record_benchmark_result(
+            db,
+            model_id=run.model,
+            effort=run.effort,
+            task_id=task.id,
+            task_type=task.benchmark_type,
+            attempt=run.attempt,
+            passed=final_pass,
+            input_tokens=tokens.get("input_tokens"),
+            output_tokens=tokens.get("output_tokens"),
+            reasoning_tokens=tokens.get("reasoning_tokens"),
+            total_tokens=tokens.get("total_tokens"),
+            builder_min=builder_min,
+            usage_before_pct=before,
+            usage_after_pct=after,
+            cost_usd=cost_usd,
+            notes=("build_ok=" + str(build_ok)),
+        )
+        planner.mark_complete(run, final_pass)
+        cleanup_replay_worktree(task.repo, wt, branch)
+
+        if not attempt1_complete and not any(r.attempt == 1 for r in planner.pending()):
+            attempt1_complete = True
+            retry_models = planner.models_needing_retry(
+                len(task_ids),
+                within_points=float(policy.get("retry_within_points_of_leader", 10)),
+            )
+            if retry_models:
+                added = planner.schedule_retries(retry_models)
+                log("scheduled attempt 2 for: " + ", ".join(sorted(retry_models)) + f" ({len(added)} runs)")
+
+    print_benchmark_table(db)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Grok 5 beta acceptance replay harness")
+    p = argparse.ArgumentParser(description="Grok 5 acceptance and workflow benchmark harness")
     p.add_argument("--root", type=Path, default=None, help="grok-factory root")
     p.add_argument("--results-dir", type=Path, default=None)
     p.add_argument("--worktrees-dir", type=Path, default=DEFAULT_WORKTREES)
@@ -773,14 +1070,52 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--simulate", type=Path, default=None, help="JSON map of task|model|effort -> bool for dry-run sweep proof")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--grok-bin", default="grok")
+    p.add_argument(
+        "--workflow-benchmark",
+        action="store_true",
+        help="deterministic workflow benchmark (included pool models)",
+    )
+    p.add_argument("--validate-tasks", action="store_true", help="verify pinned tasks (parent fail, merge pass)")
+    p.add_argument("--benchmark-table", action="store_true", help="print benchmark aggregates from the ledger DB")
+    p.add_argument("--allow-paid", action="store_true", help="allow paid/frontier models ( cap $3/model )")
+    p.add_argument(
+        "--new-candidate",
+        default="",
+        help="model id exempt from the 30-day benchmark cooldown",
+    )
+    p.add_argument("--benchmark-db", type=Path, default=None, help="ledger DB for benchmark rows")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     factory_root = (args.root or find_root()).resolve()
-    results_dir = (args.results_dir or (factory_root / DEFAULT_RESULTS)).resolve()
+    if args.workflow_benchmark:
+        results_dir = (args.results_dir or (factory_root / BENCHMARK_DEFAULT_RESULTS)).resolve()
+    else:
+        results_dir = (args.results_dir or (factory_root / DEFAULT_RESULTS)).resolve()
     lock = AcceptanceLock(results_dir / ".acceptance.lock")
+
+    if args.validate_tasks:
+        return validate_benchmark_tasks(args.worktrees_dir, quiet=args.quiet)
+
+    if args.benchmark_table:
+        db = args.benchmark_db or run_ledger.db_path(args.benchmark_db, factory_root)
+        return print_benchmark_table(Path(db))
+
+    if args.workflow_benchmark:
+        return execute_workflow_benchmark(
+            factory_root=factory_root,
+            results_dir=results_dir,
+            worktrees_dir=args.worktrees_dir,
+            dry_run=args.dry_run,
+            force=args.force,
+            allow_paid=args.allow_paid,
+            new_candidate=args.new_candidate or None,
+            grok_bin=args.grok_bin,
+            quiet=args.quiet,
+            db_path=args.benchmark_db,
+        )
 
     if args.dry_run:
         if not args.quiet:

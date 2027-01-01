@@ -500,6 +500,84 @@ def _num(value: float | None, digits: int = 2) -> str:
     return "-" if value is None else format(value, "." + str(digits) + "f")
 
 
+def holdout_runs_by_task_type(
+    registry_data: dict[str, Any],
+    db_path: Path,
+) -> dict[str, int]:
+    """Map holdout ledger runs (by lane) onto workflow benchmark task_type labels."""
+    wf = registry_data.get("workflow_benchmark")
+    lane_map = {}
+    if isinstance(wf, dict) and isinstance(wf.get("holdout_lane_for_task_type"), dict):
+        lane_map = {str(k): str(v) for k, v in wf["holdout_lane_for_task_type"].items()}
+    by_lane: dict[str, int] = {}
+    for row in ledger.model_stats(db_path, None):
+        lane = str(row.get("lane") or "")
+        by_lane[lane] = by_lane.get(lane, 0) + int(row.get("runs") or 0)
+    out: dict[str, int] = {}
+    for task_type, lane in lane_map.items():
+        out[task_type] = by_lane.get(lane, 0)
+    return out
+
+
+def benchmark_override_status(
+    registry_data: dict[str, Any],
+    samples_by_task_type: dict[str, int],
+) -> dict[str, Any]:
+    """Whether real-run data overrides benchmarks per task_type (workflow_benchmark policy)."""
+    wf = registry_data.get("workflow_benchmark")
+    if not isinstance(wf, dict):
+        return {"threshold": 10, "overrides": {}, "active": False}
+    thresh = wf.get("real_run_override_min_samples_per_task_type", 10)
+    if not isinstance(thresh, int) or thresh < 1:
+        thresh = 10
+    overrides = {tt: int(samples_by_task_type.get(tt, 0)) >= thresh for tt in samples_by_task_type}
+    return {
+        "threshold": thresh,
+        "samples_by_task_type": dict(samples_by_task_type),
+        "overrides": overrides,
+        "active": any(overrides.values()),
+    }
+
+
+def _cmd_benchmark_summary(args: argparse.Namespace, root: Path) -> int:
+    db = ledger.db_path(args.db, root)
+    try:
+        data, _ = load_valid_registry(args.registry, root)
+    except RegistryError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_FAILED
+    bench_samples = ledger.benchmark_samples_by_task_type(db)
+    holdout_by_type = holdout_runs_by_task_type(data, db)
+    status = benchmark_override_status(data, holdout_by_type)
+    bench_rows = ledger.benchmark_summary_by_model(db)
+    payload = {
+        "db": str(db),
+        "benchmark_summaries": bench_rows,
+        "benchmark_passing_samples_by_task_type": bench_samples,
+        "real_run_override": status,
+        "workflow_benchmark": data.get("workflow_benchmark"),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return EXIT_OK
+    from grok_factory.acceptance.benchmark import format_results_table
+
+    if bench_rows:
+        print(format_results_table(bench_rows))
+    else:
+        print("no workflow benchmark rows in " + str(db))
+    print("")
+    print(
+        "real-run override threshold: "
+        + str(status["threshold"])
+        + " passing holdout runs per task_type (lane proxy)"
+    )
+    for tt, on in sorted(status.get("overrides", {}).items()):
+        mark = "OVERRIDE" if on else "benchmark"
+        print(f"  {tt or '(empty)'}: {mark} (n={status['samples_by_task_type'].get(tt, 0)})")
+    return EXIT_OK
+
+
 def _cmd_stats(args: argparse.Namespace, root: Path) -> int:
     policy = None
     try:
@@ -657,14 +735,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--retries", type=int, default=None)
     p_up.add_argument("--retro-path", default=None)
     p_up.add_argument("--tests-after", default=None)
+
+    p_bench = sub.add_parser(
+        "benchmark-summary",
+        help="workflow benchmark table and real-run override gate",
+    )
+    common(p_bench)
+    p_bench.add_argument("--db", type=Path, default=None, help="ledger path (default: .grok-factory/runs.db)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     root = (args.root or find_root()).resolve()
-    handlers = {"validate": _cmd_validate, "list": _cmd_list, "resolve": _cmd_resolve,
-                "stats": _cmd_stats, "record": _cmd_record, "update": _cmd_update}
+    handlers = {
+        "validate": _cmd_validate,
+        "list": _cmd_list,
+        "resolve": _cmd_resolve,
+        "stats": _cmd_stats,
+        "record": _cmd_record,
+        "update": _cmd_update,
+        "benchmark-summary": _cmd_benchmark_summary,
+    }
     try:
         return handlers[args.command](args, root)
     except RegistryError as exc:

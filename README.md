@@ -431,6 +431,41 @@ acceptance pytest commands.
 | 6 | usage pacer NO-GO |
 | 7 | meter budget stop |
 
+## Workflow benchmark (registry steering)
+
+Deterministic replay benchmark on **grok_development** tasks (hidden tests overlaid
+from the merge commit, plus **ruff** `F821` on changed production Python, same as CI).
+One harness: `scripts/grok5_acceptance.py` with `--workflow-benchmark`. Grok 5
+acceptance without that flag is unchanged.
+
+The `grok` CLI has **no `--temperature` flag** (checked via `grok --help`); pinning
+uses **model**, **`--effort high`** (reference level; `composer-2.5` omits effort),
+and **`--permission-mode bypassPermissions`**.
+
+```bash
+# Plan only (no models, no spend)
+python3 scripts/grok5_acceptance.py --workflow-benchmark --dry-run
+
+# Validate pinned tasks: merge PASS, parent+overlay FAIL
+python3 scripts/grok5_acceptance.py --validate-tasks
+
+# Results table from ledger
+python3 scripts/grok5_acceptance.py --benchmark-table --benchmark-db .grok-factory/runs.db
+
+# Included pool run (weekly meter; refuses paid models)
+python3 scripts/grok5_acceptance.py --workflow-benchmark --force
+
+# Paid frontier candidate later (<$3/model cap; prepaid credit)
+python3 scripts/grok5_acceptance.py --workflow-benchmark --allow-paid \
+  --new-candidate gpt-6.3-astra --force
+```
+
+Rows live in **`benchmark_results`** beside `runs` in `.grok-factory/runs.db`
+(schema v4). They are not counted as factory slice builds. Override rule:
+`python3 -m grok_factory registry benchmark-summary` — real holdout runs override
+benchmark scores per task type once **n ≥ 10** (see `workflow_benchmark` in
+`config/model_registry.json`).
+
 ## Exit codes
 
 | Code | Meaning |

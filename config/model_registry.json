@@ -210,5 +210,24 @@
     "min_holdout_pass_rate": 0.9,
     "max_avg_retries": 1,
     "note": "A model is promotion-eligible for a lane only after enough ledger runs meet every threshold. Promotion is a human edit to this file."
+  },
+  "workflow_benchmark": {
+    "included_models": [
+      "grok-4.7",
+      "grok-4.6",
+      "grok-4.5",
+      "composer-2.5"
+    ],
+    "pinned_effort": "high",
+    "paid_cost_cap_usd": 3.0,
+    "rerun_cooldown_days": 30,
+    "retry_within_points_of_leader": 10,
+    "real_run_override_min_samples_per_task_type": 10,
+    "holdout_lane_for_task_type": {
+      "build-infra": "build",
+      "docs": "spec",
+      "ui": "ui"
+    },
+    "note": "Once real factory holdout runs reach real_run_override_min_samples_per_task_type per task_type (counted via holdout_lane_for_task_type), measured pass rates override public benchmark scores for registry steering. Threshold 10 balances stability (variance on small N) with timely refresh."
   }
 }

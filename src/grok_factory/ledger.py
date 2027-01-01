@@ -25,7 +25,7 @@ from typing import Any
 
 from grok_factory.paths import factory_main_root, find_root
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 HEARTBEAT_INTERVAL_SEC = 60
 
 RUN_STATUS_RUNNING = "running"
@@ -53,6 +53,30 @@ MIGRATION_V3_COLUMNS: tuple[tuple[str, str], ...] = (
     ("heartbeat_at_utc", "TEXT"),
     ("runner_pid", "INTEGER"),
 )
+
+BENCHMARK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS benchmark_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at_utc TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL,
+    task_type TEXT NOT NULL DEFAULT '',
+    attempt INTEGER NOT NULL DEFAULT 1,
+    passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    total_tokens INTEGER,
+    builder_min REAL,
+    usage_before_pct REAL,
+    usage_after_pct REAL,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    notes TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS benchmark_model_recorded ON benchmark_results (model_id, recorded_at_utc);
+CREATE INDEX IF NOT EXISTS benchmark_task_type ON benchmark_results (task_type);
+"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -115,12 +139,21 @@ def _table_columns(conn: sqlite3.Connection) -> set[str]:
     return {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
 
 
+def _benchmark_table_exists(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='benchmark_results'",
+    ).fetchone()
+    return row is not None
+
+
 def migrate_schema(conn: sqlite3.Connection) -> None:
     """Add v2/v3 columns to an existing database without altering existing values."""
     existing = _table_columns(conn)
     for name, typedef in MIGRATION_V2_COLUMNS + MIGRATION_V3_COLUMNS:
         if name not in existing:
             conn.execute("ALTER TABLE runs ADD COLUMN " + name + " " + typedef)
+    if not _benchmark_table_exists(conn):
+        conn.executescript(BENCHMARK_SCHEMA)
     conn.execute("PRAGMA user_version = " + str(SCHEMA_VERSION))
 
 
@@ -430,6 +463,190 @@ def promotion_check(row: dict[str, Any], policy: dict[str, Any] | None) -> tuple
         blockers.append("avg retries " + format(row["avg_retries"], ".2f") + " > "
                         + format(policy["max_avg_retries"], ".2f"))
     return not blockers, blockers
+
+
+def record_benchmark_result(
+    path: Path,
+    *,
+    model_id: str,
+    effort: str = "",
+    task_id: str,
+    task_type: str = "",
+    attempt: int = 1,
+    passed: bool,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
+    total_tokens: int | None = None,
+    builder_min: float | None = None,
+    usage_before_pct: float | None = None,
+    usage_after_pct: float | None = None,
+    cost_usd: float = 0.0,
+    notes: str = "",
+    recorded_at_utc: str | None = None,
+) -> int:
+    if not model_id or not task_id:
+        raise ValueError("model_id and task_id are required")
+    if attempt < 1:
+        raise ValueError("attempt must be >= 1")
+    stamp = recorded_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with closing(connect(Path(path))) as conn, conn:
+        cur = conn.execute(
+            "INSERT INTO benchmark_results "
+            "(recorded_at_utc, model_id, effort, task_id, task_type, attempt, passed,"
+            " input_tokens, output_tokens, reasoning_tokens, total_tokens, builder_min,"
+            " usage_before_pct, usage_after_pct, cost_usd, notes)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                stamp,
+                model_id,
+                effort,
+                task_id,
+                task_type,
+                int(attempt),
+                1 if passed else 0,
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                total_tokens,
+                builder_min,
+                usage_before_pct,
+                usage_after_pct,
+                float(cost_usd or 0.0),
+                notes,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def benchmark_last_completed_at(path: Path, model_id: str) -> str | None:
+    path = Path(path)
+    if str(path) != ":memory:" and not path.is_file():
+        return None
+    with closing(connect(path)) as conn:
+        if not _benchmark_table_exists(conn):
+            return None
+        row = conn.execute(
+            "SELECT MAX(recorded_at_utc) AS last FROM benchmark_results WHERE model_id = ?",
+            (model_id,),
+        ).fetchone()
+    if row is None or row["last"] is None:
+        return None
+    return str(row["last"])
+
+
+def benchmark_model_cost_sum(path: Path, model_id: str) -> float:
+    path = Path(path)
+    if str(path) != ":memory:" and not path.is_file():
+        return 0.0
+    with closing(connect(path)) as conn:
+        if not _benchmark_table_exists(conn):
+            return 0.0
+        row = conn.execute(
+            "SELECT SUM(cost_usd) AS s FROM benchmark_results WHERE model_id = ?",
+            (model_id,),
+        ).fetchone()
+    return float(row["s"] or 0.0) if row else 0.0
+
+
+def benchmark_results_rows(path: Path, *, model_id: str | None = None) -> list[dict[str, Any]]:
+    path = Path(path)
+    if str(path) != ":memory:" and not path.is_file():
+        return []
+    with closing(connect(path)) as conn:
+        if not _benchmark_table_exists(conn):
+            return []
+        if model_id:
+            rows = conn.execute(
+                "SELECT * FROM benchmark_results WHERE model_id = ? ORDER BY recorded_at_utc, id",
+                (model_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM benchmark_results ORDER BY recorded_at_utc, id",
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def benchmark_summary_by_model(path: Path) -> list[dict[str, Any]]:
+    """Aggregate benchmark rows for the results table command."""
+    path = Path(path)
+    if str(path) != ":memory:" and not path.is_file():
+        return []
+    with closing(connect(path)) as conn:
+        if not _benchmark_table_exists(conn):
+            return []
+        models = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT model_id FROM benchmark_results ORDER BY model_id",
+            ).fetchall()
+        ]
+    summaries: list[dict[str, Any]] = []
+    for mid in models:
+        rows = benchmark_results_rows(path, model_id=mid)
+        task_best: dict[str, bool] = {}
+        task_type_map: dict[str, str] = {}
+        times: list[float] = []
+        tokens_sum = 0
+        usage_deltas: list[float] = []
+        cost_sum = 0.0
+        by_type: dict[str, list[bool]] = {}
+        for row in rows:
+            tid = str(row["task_id"])
+            passed = bool(row["passed"])
+            task_best[tid] = task_best.get(tid, False) or passed
+            task_type_map[tid] = str(row.get("task_type") or "")
+            if row.get("builder_min") is not None:
+                times.append(float(row["builder_min"]))
+            if row.get("total_tokens") is not None:
+                tokens_sum += int(row["total_tokens"])
+            before, after = row.get("usage_before_pct"), row.get("usage_after_pct")
+            if before is not None and after is not None:
+                usage_deltas.append(float(after) - float(before))
+            cost_sum += float(row.get("cost_usd") or 0.0)
+        for tid, ok in task_best.items():
+            tt = task_type_map.get(tid, "")
+            by_type.setdefault(tt, []).append(ok)
+        passed_n = sum(1 for v in task_best.values() if v)
+        total_n = len(task_best)
+        med = "-"
+        if times:
+            st = sorted(times)
+            med = format(st[len(st) // 2], ".1f")
+        meter = "-"
+        if usage_deltas:
+            meter = format(sum(usage_deltas), "+.2f") + " pts"
+        elif cost_sum > 0:
+            meter = "$" + format(cost_sum, ".2f")
+        type_bits = [f"{tt}:{sum(1 for v in vals if v)}/{len(vals)}" for tt, vals in sorted(by_type.items())]
+        summaries.append({
+            "model_id": mid,
+            "passed": passed_n,
+            "total": total_n,
+            "pass_rate": format(100.0 * passed_n / total_n, ".1f") + "%" if total_n else "-",
+            "median_minutes": med,
+            "total_tokens": tokens_sum or "-",
+            "meter_or_cost": meter,
+            "by_type": ", ".join(type_bits),
+        })
+    return summaries
+
+
+def benchmark_samples_by_task_type(path: Path) -> dict[str, int]:
+    """Count passing benchmark rows per task_type (for override gate)."""
+    path = Path(path)
+    out: dict[str, int] = {}
+    with closing(connect(path)) as conn:
+        if not _benchmark_table_exists(conn):
+            return out
+        rows = conn.execute(
+            "SELECT task_type, COUNT(*) AS n FROM benchmark_results WHERE passed = 1"
+            " GROUP BY task_type",
+        ).fetchall()
+    for r in rows:
+        out[str(r["task_type"] or "")] = int(r["n"])
+    return out
 
 
 def model_stats(path: Path, policy: dict[str, Any] | None = None) -> list[dict[str, Any]]:

@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from grok_factory.acceptance.tasks import AcceptanceTask
+from grok_factory.acceptance.tasks import RUFF_BIN, AcceptanceTask
 
 
 def acceptance_task_scoring_prereqs(task: AcceptanceTask) -> str | None:
@@ -214,6 +214,104 @@ def scope_creep_files(task: AcceptanceTask, worktree: Path) -> list[str]:
     return sorted(actual - merge_set)
 
 
+def changed_paths_vs_base(worktree: Path, base_commit: str) -> list[str]:
+    proc = _git(worktree, "diff", "--name-only", base_commit, "HEAD")
+    if proc.returncode != 0:
+        return []
+    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def changed_python_production_paths(worktree: Path, base_commit: str) -> list[str]:
+    out: list[str] = []
+    for path in changed_paths_vs_base(worktree, base_commit):
+        if not path.endswith(".py"):
+            continue
+        if is_test_overlay_path(path):
+            continue
+        out.append(path)
+    return out
+
+
+def run_ruff_f821(paths: list[str], cwd: Path, ruff_bin: str = RUFF_BIN) -> tuple[bool, str]:
+    if not paths:
+        return True, ""
+    if not Path(ruff_bin).is_file():
+        return False, "ruff not found at " + ruff_bin + "\n"
+    try:
+        proc = subprocess.run(
+            [ruff_bin, "check", "--select", "F821", *paths],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        return False, "ruff failed to start: " + str(exc) + "\n"
+    combined = (proc.stdout or "") + (proc.stderr or "")
+    return proc.returncode == 0, combined
+
+
+def run_typecheck(cmd: str, cwd: Path) -> tuple[bool, str]:
+    if not cmd.strip():
+        return True, ""
+    argv = shlex.split(cmd)
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=3600,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        return False, "typecheck failed to start: " + str(exc) + "\n"
+    combined = (proc.stdout or "") + (proc.stderr or "")
+    return proc.returncode == 0, combined
+
+
+def production_paths_in_merge(task: AcceptanceTask) -> list[str]:
+    return [
+        p
+        for p in merge_changed_paths(task)
+        if p.endswith(".py") and not is_test_overlay_path(p)
+    ]
+
+
+def grade_task_deterministic(
+    task: AcceptanceTask,
+    worktree: Path,
+    *,
+    base_commit: str | None = None,
+    overlay_paths: list[str] | None = None,
+    lint_from_merge_diff: bool = False,
+) -> tuple[bool, str]:
+    """Hidden tests (optional overlay) + ruff F821 on changed production Python + optional typecheck."""
+    base = base_commit or task.base_commit
+    combined = ""
+    if overlay_paths:
+        err = checkout_paths_from_merge(worktree, task.repo, task.merge_commit, overlay_paths)
+        if err:
+            return False, err + "\n"
+    score_ok, score_out = run_score_commands(task.score_commands, worktree)
+    combined += score_out
+    if not score_ok:
+        return False, combined
+    if lint_from_merge_diff:
+        py_paths = production_paths_in_merge(task)
+    else:
+        py_paths = changed_python_production_paths(worktree, base)
+        if not py_paths:
+            py_paths = production_paths_in_merge(task)
+    py_paths = [p for p in py_paths if (worktree / p).is_file()]
+    lint_ok, lint_out = run_ruff_f821(py_paths, worktree)
+    combined += lint_out
+    if not lint_ok:
+        return False, combined
+    tc_ok, tc_out = run_typecheck(task.typecheck_cmd, worktree)
+    combined += tc_out
+    return tc_ok, combined
+
+
 def verify_scoring_in_worktree(task: AcceptanceTask, worktrees_parent: Path) -> dict[str, Any]:
     overlay = overlay_paths_for_scoring(task)
     report: dict[str, Any] = {
@@ -236,8 +334,20 @@ def verify_scoring_in_worktree(task: AcceptanceTask, worktrees_parent: Path) -> 
         if overlay:
             checkout_paths_from_merge(merge_wt, task.repo, task.merge_commit, overlay)
             checkout_paths_from_merge(base_wt, task.repo, task.merge_commit, overlay)
-        merge_ok, _ = run_score_commands(task.score_commands, merge_wt)
-        base_ok, _ = run_score_commands(task.score_commands, base_wt)
+        merge_ok, _ = grade_task_deterministic(
+            task,
+            merge_wt,
+            base_commit=task.merge_commit,
+            overlay_paths=overlay or None,
+            lint_from_merge_diff=True,
+        )
+        base_ok, _ = grade_task_deterministic(
+            task,
+            base_wt,
+            base_commit=task.base_commit,
+            overlay_paths=overlay or None,
+            lint_from_merge_diff=True,
+        )
         report["merge_pass"] = merge_ok
         report["base_pass_after_overlay"] = base_ok
     finally:
