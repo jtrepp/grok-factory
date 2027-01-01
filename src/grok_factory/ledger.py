@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +25,13 @@ from typing import Any
 
 from grok_factory.paths import factory_main_root, find_root
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+HEARTBEAT_INTERVAL_SEC = 60
+
+RUN_STATUS_RUNNING = "running"
+RUN_STATUS_COMPLETED = "completed"
+RUN_STATUS_FAILED = "failed"
+RUN_STATUS_REFUSED = "refused"
 
 # Columns added in schema v2 (idempotent migration via ALTER TABLE).
 MIGRATION_V2_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -39,6 +46,12 @@ MIGRATION_V2_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pr_url", "TEXT NOT NULL DEFAULT ''"),
     ("merge_sha", "TEXT NOT NULL DEFAULT ''"),
     ("retro_path", "TEXT NOT NULL DEFAULT ''"),
+)
+
+MIGRATION_V3_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("status", "TEXT NOT NULL DEFAULT ''"),
+    ("heartbeat_at_utc", "TEXT"),
+    ("runner_pid", "INTEGER"),
 )
 
 SCHEMA = """
@@ -68,14 +81,19 @@ CREATE TABLE IF NOT EXISTS runs (
     tests_after TEXT NOT NULL DEFAULT '',
     pr_url TEXT NOT NULL DEFAULT '',
     merge_sha TEXT NOT NULL DEFAULT '',
-    retro_path TEXT NOT NULL DEFAULT ''
+    retro_path TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    heartbeat_at_utc TEXT,
+    runner_pid INTEGER
 );
 CREATE INDEX IF NOT EXISTS runs_model_lane ON runs (model_id, lane);
 """
 
 UPDATABLE_COLUMNS = frozenset({
-    "pr_url", "merge_sha", "retries", "retro_path", "tests_after",
-    "holdout_passed", "notes", "ended_at_utc",
+    "pr_url", "merge_sha", "retries", "retro_path", "tests_after", "tests_before",
+    "holdout_passed", "notes", "ended_at_utc", "recorded_at_utc", "status",
+    "heartbeat_at_utc", "runner_pid", "duration_sec", "builder_sec",
+    "usage_before_pct", "usage_after_pct", "scenarios_passed", "scenarios_total",
 })
 
 
@@ -98,9 +116,9 @@ def _table_columns(conn: sqlite3.Connection) -> set[str]:
 
 
 def migrate_schema(conn: sqlite3.Connection) -> None:
-    """Add v2 columns to an existing database without altering existing values."""
+    """Add v2/v3 columns to an existing database without altering existing values."""
     existing = _table_columns(conn)
-    for name, typedef in MIGRATION_V2_COLUMNS:
+    for name, typedef in MIGRATION_V2_COLUMNS + MIGRATION_V3_COLUMNS:
         if name not in existing:
             conn.execute("ALTER TABLE runs ADD COLUMN " + name + " " + typedef)
     conn.execute("PRAGMA user_version = " + str(SCHEMA_VERSION))
@@ -146,6 +164,7 @@ def record_run(
     estimated_cost_usd: float = 0.0,
     notes: str = "",
     recorded_at_utc: str | None = None,
+    status: str = "",
 ) -> int:
     if not model_id:
         raise ValueError("model_id is required")
@@ -160,14 +179,203 @@ def record_run(
             "INSERT INTO runs (recorded_at_utc, spec_name, slice_id, lane, size, model_id, effort,"
             " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
             " estimated_cost_usd, notes, repo, started_at_utc, ended_at_utc, builder_sec,"
-            " usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path,"
+            " status, heartbeat_at_utc, runner_pid)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
             (stamp, spec_name, str(slice_id), lane, size, model_id, effort, 1 if holdout_passed else 0,
              int(scenarios_passed), int(scenarios_total), int(retries), duration_sec,
              float(estimated_cost_usd or 0.0), notes, repo, started_at_utc, ended_at_utc, bsec,
-             usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path),
+             usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path,
+             status or (RUN_STATUS_COMPLETED if ended_at_utc else "")),
         )
         return int(cur.lastrowid)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def start_run(
+    path: Path,
+    *,
+    model_id: str,
+    lane: str = "",
+    size: str = "",
+    spec_name: str = "",
+    slice_id: str = "",
+    repo: str = "",
+    effort: str = "",
+    scenarios_passed: int = 0,
+    scenarios_total: int = 0,
+    retries: int = 0,
+    usage_before_pct: float | None = None,
+    tests_before: str = "",
+    estimated_cost_usd: float = 0.0,
+    notes: str = "",
+    started_at_utc: str | None = None,
+    recorded_at_utc: str | None = None,
+    heartbeat_at_utc: str | None = None,
+    runner_pid: int | None = None,
+) -> int:
+    """Insert an in-flight run row (status running)."""
+    if not model_id:
+        raise ValueError("model_id is required")
+    stamp = started_at_utc or _utc_now()
+    recorded = recorded_at_utc or stamp
+    heartbeat = heartbeat_at_utc or stamp
+    pid = runner_pid if runner_pid is not None else os.getpid()
+    with closing(connect(Path(path))) as conn, conn:
+        cur = conn.execute(
+            "INSERT INTO runs (recorded_at_utc, spec_name, slice_id, lane, size, model_id, effort,"
+            " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
+            " estimated_cost_usd, notes, repo, started_at_utc, ended_at_utc, builder_sec,"
+            " usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path,"
+            " status, heartbeat_at_utc, runner_pid)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL,"
+            " ?, NULL, ?, '', '', '', '', ?, ?, ?)",
+            (recorded, spec_name, str(slice_id), lane, size, model_id, effort,
+             int(scenarios_passed), int(scenarios_total), int(retries),
+             float(estimated_cost_usd or 0.0), notes, repo, stamp,
+             usage_before_pct, tests_before,
+             RUN_STATUS_RUNNING, heartbeat, int(pid)),
+        )
+        return int(cur.lastrowid)
+
+
+def touch_heartbeat(path: Path, run_id: int) -> None:
+    stamp = _utc_now()
+    update_run(path, run_id, heartbeat_at_utc=stamp)
+
+
+def finalize_run(path: Path, run_id: int, *, status: str, **fields: Any) -> None:
+    if status not in (RUN_STATUS_COMPLETED, RUN_STATUS_FAILED, RUN_STATUS_REFUSED, ""):
+        raise ValueError("invalid run status: " + status)
+    fields = dict(fields)
+    fields["status"] = status
+    update_run(path, run_id, **fields)
+
+
+def record_refused(path: Path, **fields: Any) -> int:
+    """One-shot refused row (no heartbeat)."""
+    fields = dict(fields)
+    fields["holdout_passed"] = False
+    stamp = fields.pop("ended_at_utc", None) or fields.pop("started_at_utc", None) or _utc_now()
+    fields.setdefault("started_at_utc", stamp)
+    fields.setdefault("ended_at_utc", stamp)
+    fields.setdefault("recorded_at_utc", stamp)
+    fields.setdefault("duration_sec", 0.0)
+    fields.setdefault("builder_sec", 0.0)
+    with closing(connect(Path(path))) as conn, conn:
+        cur = conn.execute(
+            "INSERT INTO runs (recorded_at_utc, spec_name, slice_id, lane, size, model_id, effort,"
+            " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
+            " estimated_cost_usd, notes, repo, started_at_utc, ended_at_utc, builder_sec,"
+            " usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path,"
+            " status, heartbeat_at_utc, runner_pid)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                fields.get("recorded_at_utc", stamp),
+                fields.get("spec_name", ""),
+                str(fields.get("slice_id", "")),
+                fields.get("lane", ""),
+                fields.get("size", ""),
+                fields["model_id"],
+                fields.get("effort", ""),
+                int(fields.get("scenarios_passed", 0)),
+                int(fields.get("scenarios_total", 0)),
+                int(fields.get("retries", 0)),
+                fields.get("duration_sec"),
+                float(fields.get("estimated_cost_usd", 0.0)),
+                fields.get("notes", ""),
+                fields.get("repo", ""),
+                fields.get("started_at_utc"),
+                fields.get("ended_at_utc"),
+                fields.get("builder_sec"),
+                fields.get("usage_before_pct"),
+                fields.get("usage_after_pct"),
+                fields.get("tests_before", ""),
+                fields.get("tests_after", ""),
+                fields.get("pr_url", ""),
+                fields.get("merge_sha", ""),
+                fields.get("retro_path", ""),
+                RUN_STATUS_REFUSED,
+                fields.get("heartbeat_at_utc"),
+                fields.get("runner_pid"),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+class RunSession:
+    """Start a running ledger row, heartbeat while work runs, finalize one row at the end."""
+
+    def __init__(self, path: Path, *, heartbeat_interval: float | None = None) -> None:
+        self.path = Path(path)
+        self.interval = HEARTBEAT_INTERVAL_SEC if heartbeat_interval is None else heartbeat_interval
+        self.run_id: int | None = None
+        self.start_error: str | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._start_fields: dict[str, Any] = {}
+
+    def start(self, **fields: Any) -> int | None:
+        self._start_fields = dict(fields)
+        try:
+            self.run_id = start_run(self.path, **fields)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            err_type = "sqlite3.Error" if isinstance(exc, sqlite3.Error) else type(exc).__name__
+            self.start_error = err_type + ": " + str(exc)
+            return None
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._heartbeat_loop, daemon=True, name="ledger-heartbeat")
+        self._thread.start()
+        return self.run_id
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            if self.run_id is None:
+                continue
+            try:
+                touch_heartbeat(self.path, self.run_id)
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+
+    def stop_heartbeat(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self.interval + 5)
+
+    def finish(self, *, status: str, holdout_passed: bool, **fields: Any) -> dict[str, Any]:
+        self.stop_heartbeat()
+        fields = dict(fields)
+        fields["holdout_passed"] = holdout_passed
+        if self.run_id is not None:
+            try:
+                finalize_run(self.path, self.run_id, status=status, **fields)
+                return {"recorded": True, "id": self.run_id, "db": str(self.path)}
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                err_type = "sqlite3.Error" if isinstance(exc, sqlite3.Error) else type(exc).__name__
+                return {"recorded": False, "id": self.run_id, "db": str(self.path),
+                        "error": err_type + ": " + str(exc)}
+        try:
+            ended = fields.get("ended_at_utc") or fields.get("recorded_at_utc") or _utc_now()
+            run_id = record_run(
+                self.path,
+                model_id=self._start_fields.get("model_id", "unknown"),
+                holdout_passed=holdout_passed,
+                status=status,
+                **{k: v for k, v in {**self._start_fields, **fields}.items()
+                   if k not in ("model_id", "holdout_passed")},
+                recorded_at_utc=ended,
+            )
+            return {"recorded": True, "id": run_id, "db": str(self.path),
+                    "fallback_insert": True, "start_error": self.start_error}
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            err_type = "sqlite3.Error" if isinstance(exc, sqlite3.Error) else type(exc).__name__
+            msg = err_type + ": " + str(exc)
+            if self.start_error:
+                msg = self.start_error + "; finalize: " + msg
+            return {"recorded": False, "db": str(self.path), "error": msg, "start_error": self.start_error}
 
 
 def update_run(path: Path, run_id: int, **fields: Any) -> None:
@@ -229,7 +437,8 @@ def model_stats(path: Path, policy: dict[str, Any] | None = None) -> list[dict[s
             " AVG(retries) AS avg_retries, AVG(duration_sec) AS avg_duration_sec,"
             " SUM(estimated_cost_usd) AS total_cost_usd, SUM(scenarios_passed) AS scenarios_passed,"
             " SUM(scenarios_total) AS scenarios_total"
-            " FROM runs GROUP BY model_id, lane"
+            " FROM runs WHERE status IS NULL OR status != ? GROUP BY model_id, lane",
+            (RUN_STATUS_RUNNING,),
         ).fetchall()
     out = []
     for r in rows:

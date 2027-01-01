@@ -309,7 +309,7 @@ def write_log(log: dict[str, Any], runs_dir: Path) -> Path:
 
 def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None = None,
               runs_dir: Path | None = None, record: bool = False,
-              db: Path | None = None) -> tuple[dict[str, Any], int]:
+              db: Path | None = None, permission_mode: str = "") -> tuple[dict[str, Any], int]:
     root = (root or find_root()).resolve()
     runs_dir = runs_dir or root / ".factory-runs"
     spec = parse_spec(spec_path)
@@ -353,6 +353,11 @@ def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None =
 
     from grok_factory import external
 
+    try:
+        permission = external.resolve_permission_mode(permission_mode)
+    except ValueError as exc:
+        return finish("failed: " + str(exc), EXIT_USAGE)
+
     lane = lane_for_slice(sl)
     effort, supports = model_registry.grok_effort_for_model(
         route["model"], lane, sl["size"], root=root, fallback_effort=str(route.get("effort", "medium")),
@@ -364,15 +369,52 @@ def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None =
         cwd=worktree,
         supports_effort=supports,
         deny=["Edit(holdouts/**)"],
+        permission_mode=permission,
     )
+    started_wall = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ledger_path = ledger.db_path(db, root)
+    session: ledger.RunSession | None = None
+    if ledger.ledger_enabled(record):
+        session = ledger.RunSession(ledger_path)
+        session.start(
+            spec_name=Path(spec["path"]).stem,
+            slice_id=sl["id"],
+            lane=lane,
+            size=sl["size"],
+            model_id=route["model"],
+            effort=effort,
+            started_at_utc=started_wall,
+            recorded_at_utc=started_wall,
+            estimated_cost_usd=estimated_cost(root, route["model"]),
+            notes="factory spec run",
+        )
+
     res = _run(build_cmd, cwd=worktree, timeout=3600)
+    perm_denied = external.grok_headless_permission_denied(res["stdout"], res["stderr"])
     log["stages"].append({"stage": "build", "exit": res["exit"], "output": _tail(res["stdout"] + res["stderr"], 5)})
 
     verdict = run_verify(worktree, sl["suite"] or "default", "full", sl["tests"])
     log["stages"].append({"stage": "verify", "result": verdict})
     log["next"] = "review the diff in " + str(worktree) + "; human gates: " + "; ".join(plan["human_gates"])
-    ok = verdict["ok"] and res["exit"] == 0
-    if ledger.ledger_enabled(record):
+    build_ok = res["exit"] == 0 and not perm_denied
+    ok = verdict["ok"] and build_ok
+    ended_wall = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if session is not None:
+        counts = verdict.get("holdouts") or {}
+        note = "factory run: " + ("verified" if ok else "verify failed")
+        if perm_denied:
+            note += "; grok headless permission denied"
+        log["ledger"] = session.finish(
+            status=ledger.RUN_STATUS_COMPLETED if ok else ledger.RUN_STATUS_FAILED,
+            holdout_passed=bool(counts.get("ok")) and build_ok,
+            scenarios_passed=int(counts.get("scenarios_passed", 0)),
+            scenarios_total=int(counts.get("scenarios_total", 0)),
+            notes=note,
+            ended_at_utc=ended_wall,
+            recorded_at_utc=ended_wall,
+            duration_sec=round(time.monotonic() - started, 3),
+        )
+    elif ledger.ledger_enabled(record):
         counts = verdict.get("holdouts") or {}
         log["ledger"] = record_ledger(
             root, db,
@@ -381,8 +423,8 @@ def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None =
             lane=lane_for_slice(sl),
             size=sl["size"],
             model_id=route["model"],
-            effort=str(route.get("effort", "")),
-            holdout_passed=bool(counts.get("ok")) and res["exit"] == 0,
+            effort=effort,
+            holdout_passed=bool(counts.get("ok")) and build_ok,
             scenarios_passed=int(counts.get("scenarios_passed", 0)),
             scenarios_total=int(counts.get("scenarios_total", 0)),
             retries=0,
@@ -429,6 +471,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--test-cmd", default="", help="shell command to run before and after the build")
     p_run.add_argument("--allow-frontier", action="store_true", help="allow frontier models for --repo")
     p_run.add_argument("--effort", default="", help="override registry effort (external run)")
+    p_run.add_argument(
+        "--permission-mode",
+        default="",
+        help="grok permission mode (acceptEdits, auto, dontAsk, bypassPermissions);"
+        " default acceptEdits or GROK_FACTORY_PERMISSION_MODE",
+    )
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("--ledger", action="store_true",
@@ -555,6 +603,7 @@ def main(argv: list[str] | None = None) -> int:
             effort_override=args.effort,
             factory_root=root,
             db=args.db,
+            permission_mode=args.permission_mode,
         )
         if args.json:
             print(json.dumps(log, indent=2))
@@ -567,6 +616,9 @@ def main(argv: list[str] | None = None) -> int:
             print("branch: " + log["branch"])
             print("model: " + route.get("model", "?") + "  effort=" + effort)
             print("reason: " + route.get("reason", ""))
+            print("pacer: " + log.get("pacer_message", ""))
+            if log.get("pacer_warning"):
+                print("pacer warning: " + log["pacer_warning"])
             print("ledger: " + log["ledger_db"])
             print("grok: " + " ".join(shlex.quote(p) for p in log["grok_cmd"]))
             if args.dry_run:
@@ -585,7 +637,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.spec.is_file():
         print("spec not found: " + str(args.spec), file=sys.stderr)
         return EXIT_USAGE
-    log, code = run_slice(args.spec, args.slice, args.dry_run, root, record=args.ledger, db=args.db)
+    log, code = run_slice(
+        args.spec, args.slice, args.dry_run, root,
+        record=args.ledger, db=args.db, permission_mode=args.permission_mode,
+    )
     if args.json:
         print(json.dumps(log, indent=2))
     elif log.get("error"):

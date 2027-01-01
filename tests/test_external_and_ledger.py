@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from grok_factory import external, factory, ledger, registry
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 SPEC = ROOT / "examples" / "expense-tracker" / "spec.md"
+NOOP_TEST_CMD = sys.executable + ' -c "pass"'
 
 
 def cli(*args: str, cwd: Path = ROOT, env: dict[str, str] | None = None):
@@ -198,6 +201,7 @@ def test_failed_build_still_records_ledger_row(minimal_external_repo, tmp_path):
         [sys.executable, "-m", "grok_factory.factory", "run",
          "--repo", str(minimal_external_repo), "--branch", "cos/fail",
          "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
          "--db", str(db), "--json"],
         cwd=str(ROOT),
         env=dict(env, PYTHONPATH=str(SRC)),
@@ -275,6 +279,69 @@ def test_tests_unknown_when_pytest_not_runnable(tmp_path, monkeypatch):
     assert not ran
     assert summary == external.UNKNOWN_TESTS
     assert exit_code == 0
+
+
+def test_run_cancellable_drains_large_stdout_and_stderr(tmp_path):
+    script = tmp_path / "big_output.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdout.write('o' * 200000)\n"
+        "sys.stderr.write('e' * 200000)\n"
+    )
+    active: list[subprocess.Popen[str] | None] = [None]
+    res = external._run_cancellable(
+        [sys.executable, str(script)],
+        tmp_path,
+        None,
+        30,
+        active=active,
+    )
+    assert res["exit"] == 0
+    assert len(res["stdout"]) == 200000
+    assert len(res["stderr"]) == 200000
+
+
+def test_run_cancellable_staged_flush_stdout_stderr(tmp_path):
+    script = tmp_path / "staged_output.py"
+    script.write_text(
+        "import sys, time\n"
+        "sys.stdout.write('abc')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.2)\n"
+        "sys.stdout.write('def')\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.write('12')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(0.2)\n"
+        "sys.stderr.write('34')\n"
+        "sys.stderr.flush()\n"
+    )
+    active: list[subprocess.Popen[str] | None] = [None]
+    res = external._run_cancellable(
+        [sys.executable, str(script)],
+        tmp_path,
+        None,
+        30,
+        active=active,
+    )
+    assert res["exit"] == 0
+    assert res["stdout"] == "abcdef"
+    assert res["stderr"] == "1234"
+
+
+def test_run_cancellable_timeout_returns_127(tmp_path):
+    script = tmp_path / "slow.py"
+    script.write_text("import time\ntime.sleep(10)\n")
+    active: list[subprocess.Popen[str] | None] = [None]
+    res = external._run_cancellable(
+        [sys.executable, str(script)],
+        tmp_path,
+        None,
+        1,
+        active=active,
+    )
+    assert res["exit"] == 127
+    assert res["stderr"] == "TimeoutExpired: command timed out"
 
 
 def test_migration_idempotent_and_preserves_v1_rows(tmp_path):
@@ -377,3 +444,375 @@ def test_ledger_update_command(tmp_path):
     bad = cli("grok_factory", "registry", "update", "--db", str(db), "--id", str(run_id),
               "--pr-url", "not-a-url")
     assert bad.returncode == 2
+
+
+def test_migration_v2_database_preserves_rows(tmp_path):
+    db = tmp_path / "runs.db"
+    ledger.create_v1_database(db)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "INSERT INTO runs (recorded_at_utc, spec_name, slice_id, lane, size, model_id, effort,"
+            " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
+            " estimated_cost_usd, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("2026-01-01T00:00:00Z", "s", "1", "build", "S", "grok-4.7", "", 1, 1, 1, 0, 1.0, 0.0, "ok"),
+        )
+        conn.commit()
+    ledger.connect(db)
+    with closing(sqlite3.connect(db)) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+        row = conn.execute("SELECT status, notes FROM runs WHERE id = 1").fetchone()
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    assert "status" in cols and "heartbeat_at_utc" in cols and "runner_pid" in cols
+    assert row[0] == "" and row[1] == "ok"
+    assert version == ledger.SCHEMA_VERSION
+
+
+def _fake_grok_script(tmp_path, body: str) -> Path:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake = fake_bin / "grok"
+    usage_stub = (
+        '#!/bin/sh\n'
+        'if [ "$1" = "usage" ]; then echo \'{"usedPercent": 1}\'; exit 0; fi\n'
+        + body
+        + "\n"
+    )
+    fake.write_text(usage_stub)
+    fake.chmod(0o755)
+    return fake_bin
+
+
+def test_ledger_running_row_during_grok_then_finalized(minimal_external_repo, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("work\n")
+    db = tmp_path / "runs.db"
+    check_py = tmp_path / "check_running.py"
+    check_py.write_text(
+        "import sqlite3, sys\n"
+        "db = sys.argv[1]\n"
+        "row = sqlite3.connect('file:' + db + '?mode=ro', uri=True).execute("
+        "'SELECT status FROM runs ORDER BY id DESC LIMIT 1').fetchone()\n"
+        "if row and row[0] == 'running':\n"
+        "    print('saw-running')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    fake_bin = _fake_grok_script(
+        tmp_path,
+        sys.executable + " " + str(check_py) + " " + str(db) + "\necho done",
+    )
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    proc = subprocess.run(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/lifecycle",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
+         "--db", str(db), "--json"],
+        cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
+        capture_output=True, text=True, timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "saw-running" in (proc.stdout + proc.stderr)
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute("SELECT status, holdout_passed FROM runs WHERE id = 1").fetchone()
+        count = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+    assert row[0] == ledger.RUN_STATUS_COMPLETED
+    assert row[1] == 1
+    assert count == 1
+
+
+def test_heartbeat_updates_while_running(minimal_external_repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(ledger, "HEARTBEAT_INTERVAL_SEC", 0.05)
+    brief = tmp_path / "brief.md"
+    brief.write_text("hb\n")
+    db = tmp_path / "runs.db"
+    fake_bin = _fake_grok_script(tmp_path, "sleep 0.25\necho ok")
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    proc = subprocess.run(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/hb",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
+         "--db", str(db), "--json"],
+        cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
+        capture_output=True, text=True, timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    with closing(sqlite3.connect(db)) as conn:
+        started, heartbeat = conn.execute(
+            "SELECT started_at_utc, heartbeat_at_utc FROM runs WHERE id = 1"
+        ).fetchone()
+    assert started and heartbeat and heartbeat >= started
+
+
+def test_pacer_no_go_skips_repo_and_ledger(minimal_external_repo, tmp_path, monkeypatch):
+    hook = tmp_path / "no_go.py"
+    hook.write_text("import json\nprint(json.dumps({'go': False}))\n")
+    monkeypatch.setenv("GROK_FACTORY_PACER", sys.executable + " " + str(hook))
+    brief = tmp_path / "brief.md"
+    brief.write_text("nope\n")
+    db = tmp_path / "runs.db"
+    before = subprocess.run(
+        ["git", "branch", "--show-current"], cwd=str(minimal_external_repo),
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    log, code = external.run_external_repo(
+        repo=minimal_external_repo,
+        branch="cos/pacer-stop",
+        lane="build",
+        size="S",
+        brief=brief,
+        factory_root=ROOT,
+        db=db,
+    )
+    assert code == external.EXIT_FAILED
+    assert "NO-GO" in log.get("pacer_message", "")
+    after = subprocess.run(
+        ["git", "branch", "--show-current"], cwd=str(minimal_external_repo),
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert after == before
+    assert not db.is_file()
+
+
+def test_pacer_go_proceeds(minimal_external_repo, tmp_path, monkeypatch):
+    hook = tmp_path / "go.py"
+    hook.write_text("import json\nprint(json.dumps({'go': True, 'pct_used': 10}))\n")
+    monkeypatch.setenv("GROK_FACTORY_PACER", sys.executable + " " + str(hook))
+    brief = tmp_path / "brief.md"
+    brief.write_text("go\n")
+    db = tmp_path / "runs.db"
+    fake_bin = _fake_grok_script(tmp_path, "echo ok")
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    proc = subprocess.run(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/pacer-go",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
+         "--db", str(db), "--json"],
+        cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
+        capture_output=True, text=True, timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert "GO" in data.get("pacer_message", "")
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
+
+
+def test_permission_denied_output_fails_despite_exit_zero(minimal_external_repo, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("perm\n")
+    db = tmp_path / "runs.db"
+    msg = 'permission required: Write foo was not run, as a headless run cannot ask for approval'
+    fake_bin = _fake_grok_script(tmp_path, "echo '" + msg + "'\nexit 0")
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    proc = subprocess.run(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/perm",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
+         "--db", str(db), "--json"],
+        cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
+        capture_output=True, text=True, timeout=300,
+    )
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    with closing(sqlite3.connect(db)) as conn:
+        status, notes = conn.execute("SELECT status, notes FROM runs WHERE id = 1").fetchone()
+    assert status == ledger.RUN_STATUS_FAILED
+    assert "permission" in notes.lower()
+
+
+def test_dirty_tree_refused_records_status_refused(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "f.txt").write_text("x\n")
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-q", "-m", "c")
+    (repo / "dirty.txt").write_text("d\n")
+    brief = tmp_path / "brief.md"
+    brief.write_text("brief\n")
+    db = tmp_path / "runs.db"
+    log, code = external.run_external_repo(
+        repo=repo,
+        branch="cos/new",
+        lane="build",
+        size="S",
+        brief=brief,
+        factory_root=ROOT,
+        db=db,
+    )
+    assert code == external.EXIT_FAILED
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute("SELECT status, notes FROM runs WHERE id = 1").fetchone()
+    assert row[0] == ledger.RUN_STATUS_REFUSED
+    assert "uncommitted" in row[1]
+
+
+def test_running_rows_excluded_from_model_stats(tmp_path):
+    db = tmp_path / "runs.db"
+    ledger.start_run(db, model_id="grok-4.7", lane="build", started_at_utc="2026-01-01T00:00:00Z")
+    ledger.record_run(db, model_id="grok-4.7", lane="build", holdout_passed=False,
+                      status=ledger.RUN_STATUS_FAILED)
+    stats = ledger.model_stats(db)
+    assert len(stats) == 1
+    assert stats[0]["runs"] == 1
+
+
+def test_ledger_running_row_during_baseline_tests(minimal_external_repo, tmp_path, monkeypatch):
+    brief = tmp_path / "brief.md"
+    brief.write_text("baseline\n")
+    db = tmp_path / "runs.db"
+    obs = tmp_path / "ledger_obs.jsonl"
+    snap = tmp_path / "snap_ledger.py"
+    snap.write_text(
+        "import json, sqlite3, sys\n"
+        "from pathlib import Path\n"
+        "db, out = sys.argv[1], Path(sys.argv[2])\n"
+        "conn = sqlite3.connect('file:' + db + '?mode=ro', uri=True)\n"
+        "rows = [\n"
+        "    {'status': r[0], 'heartbeat_at_utc': r[1]}\n"
+        "    for r in conn.execute(\n"
+        "        'SELECT status, heartbeat_at_utc FROM runs ORDER BY id'\n"
+        "    ).fetchall()\n"
+        "]\n"
+        "conn.close()\n"
+        "with out.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(rows) + '\\n')\n"
+    )
+    test_cmd = sys.executable + " " + str(snap) + " " + str(db) + " " + str(obs)
+    fake_bin = _fake_grok_script(tmp_path, "echo ok")
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setenv("GROK_FACTORY_PACER", "")
+    proc = subprocess.run(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/baseline-visible",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", test_cmd,
+         "--db", str(db), "--json"],
+        cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
+        capture_output=True, text=True, timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    lines = [ln for ln in obs.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2, "test-cmd should run before and after the build"
+    before_rows = json.loads(lines[0])
+    after_rows = json.loads(lines[1])
+    assert any(r["status"] == ledger.RUN_STATUS_RUNNING for r in before_rows), (
+        "ledger row was not running during baseline tests"
+    )
+    assert any(r["status"] == ledger.RUN_STATUS_RUNNING for r in after_rows), (
+        "ledger row was not running during post-build tests"
+    )
+
+
+def test_sigterm_terminates_runner_promptly(minimal_external_repo, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("sigterm\n")
+    db = tmp_path / "runs.db"
+    pid_file = tmp_path / "grok_child.pid"
+    fake_bin = _fake_grok_script(tmp_path, "echo $$ > " + str(pid_file) + "\nsleep 300")
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/sigterm",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
+         "--db", str(db), "--json"],
+        cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(200):
+            if pid_file.is_file():
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("grok build did not start before SIGTERM")
+
+        proc.send_signal(signal.SIGTERM)
+        t0 = time.monotonic()
+        stdout, stderr = proc.communicate(timeout=5)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, "runner did not exit promptly after SIGTERM"
+        assert proc.returncode in (128 + signal.SIGTERM, -signal.SIGTERM, 1)
+        combined = stdout + stderr
+        assert combined or proc.returncode == 128 + signal.SIGTERM
+
+        with closing(sqlite3.connect(db)) as conn:
+            status, notes = conn.execute("SELECT status, notes FROM runs WHERE id = 1").fetchone()
+        assert status == ledger.RUN_STATUS_FAILED
+        assert "SIGTERM" in notes
+
+        assert pid_file.is_file()
+        child_pid = int(pid_file.read_text().strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_spec_run_ledger_start_uses_grok_effort(monkeypatch, tmp_path):
+    captured: dict[str, str] = {}
+
+    def spy_start(self, **fields):  # type: ignore[no-untyped-def]
+        captured.update(fields)
+        self.run_id = 42
+        return 42
+
+    root = tmp_path / "proj"
+    shutil.copytree(
+        ROOT,
+        root,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".factory-runs", ".factory-worktrees"),
+    )
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "baseline")
+
+    monkeypatch.setattr(ledger.RunSession, "start", spy_start)
+    monkeypatch.setattr(factory, "_run", lambda *args, **kwargs: {"exit": 0, "stdout": "", "stderr": ""})
+    monkeypatch.setattr(
+        factory,
+        "run_verify",
+        lambda *args, **kwargs: {
+            "ok": True,
+            "steps": [],
+            "holdouts": {"ok": True, "scenarios_passed": 1, "scenarios_total": 1},
+        },
+    )
+    monkeypatch.setenv("GROK_FACTORY_APPROVE_FRONTIER", "1")
+    monkeypatch.setattr(
+        factory,
+        "pacer_status",
+        lambda root: {"configured": False, "read": True, "go": True, "detail": ""},
+    )
+
+    runs_dir = tmp_path / "runs"
+    log, code = factory.run_slice(
+        root / "examples" / "expense-tracker" / "spec.md",
+        "1",
+        dry_run=False,
+        root=root,
+        runs_dir=runs_dir,
+        record=True,
+        db=tmp_path / "runs.db",
+    )
+    assert code in (factory.EXIT_OK, factory.EXIT_FAILED)
+    assert captured.get("model_id")
+    spec = factory.parse_spec(root / "examples" / "expense-tracker" / "spec.md")
+    sl = factory.find_slice(spec, "1")
+    effort, supports = registry.grok_effort_for_model(
+        captured["model_id"],
+        factory.lane_for_slice(sl),
+        sl["size"],
+        root=root,
+        fallback_effort="medium",
+    )
+    assert captured.get("effort") == effort
+    assert supports == (effort != "")
