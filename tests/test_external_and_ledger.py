@@ -1,0 +1,379 @@
+"""External-repo runner, effort passthrough, ledger migration and update."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from grok_factory import external, factory, ledger, registry
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+SPEC = ROOT / "examples" / "expense-tracker" / "spec.md"
+
+
+def cli(*args: str, cwd: Path = ROOT, env: dict[str, str] | None = None):
+    full_env = dict(os.environ, PYTHONPATH=str(SRC), PYTHONDONTWRITEBYTECODE="1")
+    full_env.pop("GROK_FACTORY_PACER", None)
+    full_env.update(env or {})
+    return subprocess.run(
+        [sys.executable, "-m", *args], cwd=str(cwd), env=full_env,
+        capture_output=True, text=True, timeout=300,
+    )
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+        cwd=str(cwd), check=True, capture_output=True, text=True,
+    )
+
+
+V1_COLUMNS = [
+    "id", "recorded_at_utc", "spec_name", "slice_id", "lane", "size", "model_id", "effort",
+    "holdout_passed", "scenarios_passed", "scenarios_total", "retries", "duration_sec",
+    "estimated_cost_usd", "notes",
+]
+
+
+def test_composer_resolve_has_no_effort():
+    data = json.loads((ROOT / "config" / "model_registry.json").read_text())
+    build = registry.resolve_route("build", "M", registry=data)
+    assert build["model"] == "composer-2.5"
+    assert build["effort"] == ""
+    assert build["supports_effort"] is False
+
+
+def test_grok_resolve_has_registry_effort():
+    data = json.loads((ROOT / "config" / "model_registry.json").read_text())
+    spec = registry.resolve_route("spec", "L", registry=data)
+    assert spec["model"] == "grok-4.7"
+    assert spec["effort"] == "high"
+    assert spec["supports_effort"] is True
+
+
+def test_grok_command_omits_effort_for_composer(tmp_path):
+    cmd = external.build_grok_command(
+        prompt="hello", model="composer-2.5", effort="", cwd=tmp_path, supports_effort=False,
+    )
+    assert "--effort" not in cmd
+    assert "-m" in cmd and "composer-2.5" in cmd
+
+
+def test_grok_command_includes_effort_for_grok(tmp_path):
+    cmd = external.build_grok_command(
+        prompt="hello", model="grok-4.7", effort="high", cwd=tmp_path, supports_effort=True,
+    )
+    assert cmd[cmd.index("--effort") + 1] == "high"
+
+
+def test_spec_slice_build_uses_registry_effort_for_routed_model(tmp_path):
+    spec = factory.parse_spec(SPEC)
+    sl = factory.find_slice(spec, "1")
+    route = factory.route_model(ROOT, sl)
+    effort, supports = registry.grok_effort_for_model(
+        route["model"], factory.lane_for_slice(sl), sl["size"], root=ROOT, fallback_effort=route["effort"],
+    )
+    cmd = external.build_grok_command(
+        prompt="build", model=route["model"], effort=effort, cwd=tmp_path, supports_effort=supports,
+        deny=["Edit(holdouts/**)"],
+    )
+    assert route["model"] == "grok-4.7"
+    assert "--effort" in cmd
+    assert cmd[cmd.index("--effort") + 1] == effort
+
+
+@pytest.fixture
+def minimal_external_repo(tmp_path):
+    repo = tmp_path / "target"
+    repo.mkdir()
+    (repo / "README.md").write_text("target repo\n")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-q", "-m", "start")
+    return repo
+
+
+@pytest.fixture
+def external_repo_with_pytest(tmp_path):
+    repo = tmp_path / "target"
+    repo.mkdir()
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_sample.py").write_text("def test_ok(): pass\n")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "start")
+    return repo
+
+
+def test_external_run_dry_run_prints_command(external_repo_with_pytest, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("Build the thing.\n")
+    log, code = external.run_external_repo(
+        repo=external_repo_with_pytest,
+        branch="cos/test-slice",
+        lane="build",
+        size="S",
+        brief=brief,
+        dry_run=True,
+        factory_root=ROOT,
+        db=tmp_path / "runs.db",
+    )
+    assert code == 0
+    assert "composer-2.5" in log["grok_cmd"]
+    assert "--effort" not in log["grok_cmd"]
+    assert str(external_repo_with_pytest) in log["grok_cmd"]
+    assert log["test_cmd"] == sys.executable + " -m pytest -q"
+
+
+def test_external_run_executes_fake_grok(minimal_external_repo, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("noop\n")
+    db = tmp_path / "runs.db"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log_file = tmp_path / "grok.log"
+    fake = fake_bin / "grok"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "echo \"$@\" >> " + str(log_file) + "\n"
+        "echo ok\n"
+    )
+    fake.chmod(0o755)
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/ext-run",
+         "--lane", "spec", "--size", "M", "--brief", str(brief),
+         "--slice", "slice-42",
+         "--test-cmd", sys.executable + " -c \"print(1)\"",
+         "--db", str(db),
+         "--json"],
+        cwd=str(ROOT),
+        env=dict(env, PYTHONPATH=str(SRC)),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["route"]["model"] == "grok-4.7"
+    assert data["ledger"]["recorded"] is True
+    assert data["slice_id"] == "slice-42"
+    invoc = log_file.read_text()
+    assert "grok-4.7" in invoc
+    assert "--effort" in invoc and "medium" in invoc
+    assert str(minimal_external_repo) in invoc
+    branch = subprocess.run(
+        ["git", "branch", "--show-current"], cwd=str(minimal_external_repo),
+        capture_output=True, text=True, check=True,
+    )
+    assert branch.stdout.strip() == "cos/ext-run"
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute("SELECT slice_id FROM runs WHERE id = 1").fetchone()
+        assert row[0] == "slice-42"
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
+
+
+def test_failed_build_still_records_ledger_row(minimal_external_repo, tmp_path):
+    brief = tmp_path / "brief.md"
+    brief.write_text("fail\n")
+    db = tmp_path / "runs.db"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake = fake_bin / "grok"
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    fake.chmod(0o755)
+    env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    proc = subprocess.run(
+        [sys.executable, "-m", "grok_factory.factory", "run",
+         "--repo", str(minimal_external_repo), "--branch", "cos/fail",
+         "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--db", str(db), "--json"],
+        cwd=str(ROOT),
+        env=dict(env, PYTHONPATH=str(SRC)),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert data["ledger"]["recorded"] is True
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute("SELECT holdout_passed, notes FROM runs WHERE id = 1").fetchone()
+    assert row[0] == 0
+    assert "grok build exit" in row[1]
+
+
+def test_prepare_external_refuses_dirty_tree_before_checkout(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "base.txt").write_text("ok\n")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "branch", "cos/x")
+    (repo / "dirty.txt").write_text("dirty\n")
+    err, code = external.prepare_external_branch(repo, "cos/x")
+    assert code == external.EXIT_FAILED
+    assert err and "uncommitted" in err
+    cur = subprocess.run(
+        ["git", "branch", "--show-current"], cwd=str(repo), capture_output=True, text=True, check=True,
+    )
+    assert cur.stdout.strip() == "main"
+    co = subprocess.run(
+        ["git", "show", "cos/x:base.txt"], cwd=str(repo), capture_output=True, text=True,
+    )
+    assert co.returncode == 0
+
+
+def test_prepare_external_accepts_git_linked_worktree(tmp_path):
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q", "-b", "main")
+    (main / "README.md").write_text("hi\n")
+    _git(main, "add", "README.md")
+    _git(main, "commit", "-q", "-m", "init")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", str(linked), "-b", "cos/linked")
+    assert external.is_git_repository(linked)
+    err, code = external.prepare_external_branch(linked, "cos/linked")
+    assert err is None and code == 0
+
+
+def test_detect_prefers_node_run_tests_mjs(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "run-tests.mjs").write_text("console.log('372 passed, 0 failed')\n")
+    (repo / "tests" / "test_sample.py").write_text("def test_x(): pass\n")
+
+    def fake_which(name: str):
+        if name == "node":
+            return "/usr/bin/node"
+        return shutil.which(name)
+
+    monkeypatch.setattr(external.shutil, "which", fake_which)
+    assert external.detect_test_command(repo) == "node tests/run-tests.mjs"
+
+
+def test_tests_unknown_when_pytest_not_runnable(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_x.py").write_text("def test_x(): pass\n")
+    monkeypatch.setattr(external, "pytest_importable", lambda _py: False)
+    assert external.detect_test_command(repo) is None
+    ran, exit_code, summary = external.run_test_command("python3 -m pytest -q", repo)
+    assert not ran
+    assert summary == external.UNKNOWN_TESTS
+    assert exit_code == 0
+
+
+def test_migration_idempotent_and_preserves_v1_rows(tmp_path):
+    db = tmp_path / "runs.db"
+    ledger.create_v1_database(db)
+    rows_in = [
+        ("2026-01-01T00:00:00Z", "spec-a", "1", "build", "S", "grok-4.7", "high",
+         1, 10, 10, 0, 12.5, 0.0, "note"),
+        ("2026-01-02T00:00:00Z", "spec-b", "2", "ui", "M", "composer-2.5", "",
+         0, 0, 10, 1, 8.0, 0.0, "fail"),
+    ]
+    with closing(sqlite3.connect(db)) as conn:
+        for row in rows_in:
+            conn.execute(
+                "INSERT INTO runs (recorded_at_utc, spec_name, slice_id, lane, size, model_id, effort,"
+                " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
+                " estimated_cost_usd, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                row,
+            )
+        conn.commit()
+
+    ledger.connect(db)
+    ledger.connect(db)
+    with closing(sqlite3.connect(db)) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(runs)")]
+        out = conn.execute(
+            "SELECT " + ", ".join(V1_COLUMNS) + " FROM runs ORDER BY id"
+        ).fetchall()
+    assert version == ledger.SCHEMA_VERSION
+    assert "repo" in cols and "pr_url" in cols
+    assert out == [(i + 1, *r) for i, r in enumerate(rows_in)]
+
+
+def test_live_style_v1_migration_keeps_eight_rows_intact(tmp_path):
+    db = tmp_path / "runs.db"
+    ledger.create_v1_database(db)
+    sample_notes = "backfill PR #2"
+    with closing(sqlite3.connect(db)) as conn:
+        for i in range(1, 9):
+            conn.execute(
+                "INSERT INTO runs (recorded_at_utc, spec_name, slice_id, lane, size, model_id, effort,"
+                " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
+                " estimated_cost_usd, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "2026-12-31T18:59:28Z", "rf-calculators", "pr" + str(i), "build", "S",
+                    "grok-4.7", "high", 1, 100 + i, 100 + i, 0, float(i * 10), 0.0, sample_notes + str(i),
+                ),
+            )
+        conn.commit()
+        before = {
+            rid: conn.execute(
+                "SELECT " + ", ".join(V1_COLUMNS) + " FROM runs WHERE id = ?", (rid,)
+            ).fetchone()
+            for rid in range(1, 9)
+        }
+    ledger.connect(db)
+    with closing(sqlite3.connect(db)) as conn:
+        for rid in range(1, 9):
+            after = conn.execute(
+                "SELECT " + ", ".join(V1_COLUMNS) + " FROM runs WHERE id = ?", (rid,)
+            ).fetchone()
+            assert after == before[rid]
+
+
+def test_ledger_db_uses_main_checkout_not_linked_worktree(tmp_path):
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q", "-b", "main")
+    (main / "holdouts").mkdir()
+    (main / "pyproject.toml").write_text("[project]\nname='factory'\n")
+    _git(main, "add", "-A")
+    _git(main, "commit", "-q", "-m", "init")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", str(linked), "-b", "dev")
+    db_main = ledger.db_path(root=main)
+    db_linked = ledger.db_path(root=linked)
+    assert db_main == main / ".grok-factory" / "runs.db"
+    assert db_linked == db_main
+
+
+def test_ledger_update_command(tmp_path):
+    db = tmp_path / "runs.db"
+    run_id = ledger.record_run(db, model_id="grok-4.7", lane="build", holdout_passed=True)
+    proc = cli(
+        "grok_factory", "registry", "update", "--db", str(db), "--id", str(run_id),
+        "--pr-url", "https://github.com/org/repo/pull/1", "--merge-sha", "abc1234",
+        "--retries", "1", "--tests-after", "20 passed", "--retro-path", "/tmp/retro.md",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute(
+            "SELECT pr_url, merge_sha, retries, tests_after, retro_path FROM runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+    assert row == (
+        "https://github.com/org/repo/pull/1", "abc1234", 1, "20 passed", "/tmp/retro.md",
+    )
+
+    bad = cli("grok_factory", "registry", "update", "--db", str(db), "--id", str(run_id),
+              "--pr-url", "not-a-url")
+    assert bad.returncode == 2

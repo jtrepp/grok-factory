@@ -132,6 +132,10 @@ python3 -m grok_factory.factory run --spec examples/expense-tracker/spec.md --sl
 
 # build one slice for real, in a new worktree under .factory-worktrees/
 python3 -m grok_factory.factory run --spec examples/expense-tracker/spec.md --slice 1
+
+# external repo: branch + brief, ledger written in this checkout
+python3 -m grok_factory run --repo /path/to/other-repo --branch cos/slice-name \
+  --lane ui --size S --brief slice-brief.md --test-cmd "npm test" --dry-run
 ```
 
 Without installing, prefix commands with `PYTHONPATH=src`.
@@ -233,6 +237,12 @@ Frontier models are used only when the caller approves them. Without
 do the work. If no included model can, the route keeps the frontier model and
 reports `approval=required`.
 
+Models that do not accept a Grok `--effort` flag set `"supports_effort": false`
+and `"effort_levels": []` in the registry (for example `composer-2.5`).
+`registry resolve` returns an empty effort for them; external runs omit
+`--effort` on the `grok` command. Models with `supports_effort` true (the
+default) pass the lane's effort level through to `grok --effort`.
+
 ```bash
 python3 -m grok_factory registry resolve --lane ui --size M
 ```
@@ -275,9 +285,15 @@ python3 -m grok_factory verify --suite expense-tracker --ledger --model grok-4.7
 python3 -m grok_factory run --spec examples/expense-tracker/spec.md --slice 1 --ledger
 
 # or enable it for every run and verify with GROK_FACTORY_LEDGER=1
-# record or replay a run by hand
+# record or replay a run by hand (including slices launched outside the runner)
 python3 -m grok_factory registry record --model composer-2.5 --lane build --size M --passed \
-  --scenarios-passed 20 --scenarios-total 20 --retries 0 --duration 41.5
+  --scenarios-passed 20 --scenarios-total 20 --retries 0 --duration 41.5 \
+  --repo /path/to/repo --started 2026-01-01T12:00:00Z --ended 2026-01-01T12:10:00Z \
+  --tests-before "143 passed" --tests-after "143 passed" --usage-before 43.2 --usage-after 44.1
+
+# after review: fill in PR, merge SHA, retries, retro path, tests after
+python3 -m grok_factory registry update --id 9 --pr-url https://github.com/org/repo/pull/3 \
+  --merge-sha 20f70e0 --retries 0 --retro-path retros/pr3.md --tests-after "181 passed"
 ```
 
 Dry runs never write to the ledger. `--db PATH` or `GROK_FACTORY_LEDGER_DB`

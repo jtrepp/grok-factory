@@ -104,9 +104,17 @@ def validate_registry(data: Any) -> list[str]:
         caps = m.get("capabilities")
         if not _string_list(caps) or not caps:
             errors.append(where + ".capabilities must be a non-empty list of strings, e.g. [\"build\", \"review\"]")
+        supports_effort = m.get("supports_effort", True)
+        if supports_effort is not False and supports_effort is not True:
+            errors.append(where + ".supports_effort must be true or false when set")
         efforts = m.get("effort_levels")
-        if not _string_list(efforts) or not efforts:
-            errors.append(where + ".effort_levels must be a non-empty list, e.g. [\"low\", \"medium\", \"high\"]")
+        if not isinstance(efforts, list) or not all(isinstance(v, str) for v in efforts):
+            errors.append(where + ".effort_levels must be a list of strings")
+        elif supports_effort is False:
+            if efforts:
+                errors.append(where + ".effort_levels must be empty when supports_effort is false")
+        elif not efforts:
+            errors.append(where + ".effort_levels must be non-empty when supports_effort is true")
         else:
             for e in efforts:
                 if e not in EFFORTS:
@@ -153,12 +161,13 @@ def validate_registry(data: Any) -> list[str]:
             if capability not in caps:
                 errors.append(where + "." + role + " (" + mid + ") lacks capability " + repr(capability)
                               + "; add it to models." + mid + ".capabilities or pick another model")
-            supported = m.get("effort_levels") if _string_list(m.get("effort_levels")) else []
-            for size, effort in efforts.items():
-                if effort not in supported:
-                    errors.append(where + ".default_effort_by_size." + str(size) + " is " + repr(effort)
-                                  + ", which " + mid + " (" + role + ") does not support; supported: "
-                                  + ", ".join(supported))
+            supported = m.get("effort_levels") if isinstance(m.get("effort_levels"), list) else []
+            if m.get("supports_effort", True) is not False:
+                for size, effort in efforts.items():
+                    if effort not in supported:
+                        errors.append(where + ".default_effort_by_size." + str(size) + " is " + repr(effort)
+                                      + ", which " + mid + " (" + role + ") does not support; supported: "
+                                      + ", ".join(supported))
         if cfg.get("primary") == cfg.get("fallback") and cfg.get("primary") is not None:
             errors.append(where + ".fallback must differ from primary so a failed route has somewhere to go")
         primary = cfg.get("primary")
@@ -189,8 +198,41 @@ def load_valid_registry(explicit: Path | None = None, root: Path | None = None) 
     return data, path
 
 
-def _fit_effort(effort: str, supported: list[str]) -> str:
+def model_supports_effort(model: dict[str, Any]) -> bool:
+    if model.get("supports_effort") is False:
+        return False
+    return model.get("supports_effort", True) is not False
+
+
+def grok_effort_for_model(
+    model_id: str,
+    lane: str,
+    size: str,
+    *,
+    root: Path | None = None,
+    fallback_effort: str = "medium",
+) -> tuple[str, bool]:
+    """Return (effort flag value, supports_effort) for a concrete model id and lane."""
+    try:
+        data, _ = load_valid_registry(root=root)
+    except RegistryError:
+        return fallback_effort, True
+    model = data["models"].get(model_id)
+    if not model:
+        return fallback_effort, True
+    if not model_supports_effort(model):
+        return "", False
+    lane_cfg = data["lanes"].get(lane, {})
+    efforts = lane_cfg.get("default_effort_by_size") or {}
+    raw = efforts.get(size.upper(), fallback_effort)
+    effort = _fit_effort(raw, list(model.get("effort_levels") or []), True)
+    return effort, True
+
+
+def _fit_effort(effort: str, supported: list[str], supports: bool = True) -> str:
     """Lower the effort to the highest level the model supports, if needed."""
+    if not supports:
+        return ""
     if effort in supported or not supported:
         return effort
     order = [e for e in EFFORTS if e in supported]
@@ -280,7 +322,12 @@ def resolve_route(
     model = models[chosen]
     if fallback == chosen:
         fallback = cfg["primary"] if cfg["primary"] != chosen else cfg["fallback"]
-    effort = _fit_effort(cfg["default_effort_by_size"][size], list(model["effort_levels"]))
+    supports = model_supports_effort(model)
+    effort = _fit_effort(
+        cfg["default_effort_by_size"][size],
+        list(model.get("effort_levels") or []),
+        supports,
+    )
     return {
         "lane": lane,
         "size": size,
@@ -297,6 +344,7 @@ def resolve_route(
         "allow_frontier": bool(allow_frontier),
         "prefer_local": bool(prefer_local),
         "reason": "; ".join(reasons),
+        "supports_effort": supports,
     }
 
 
@@ -343,7 +391,11 @@ def _cmd_list(args: argparse.Namespace, root: Path) -> int:
     rows = []
     for mid, m in data["models"].items():
         cost = m.get("cost_per_slice_usd_est", 0.0)
-        rows.append([mid, m["tier"], ", ".join(m["capabilities"]), "/".join(m["effort_levels"]),
+        if m.get("supports_effort") is False:
+            effort_display = "(none)"
+        else:
+            effort_display = "/".join(m.get("effort_levels") or [])
+        rows.append([mid, m["tier"], ", ".join(m["capabilities"]), effort_display,
                      "yes" if m["requires_approval"] else "no", "$" + format(float(cost), ".2f"),
                      str(len(m.get("guardrails") or []))])
     print(_table(rows, ["model", "tier", "capabilities", "effort", "approval", "est/slice", "guardrails"]))
@@ -363,7 +415,8 @@ def _cmd_resolve(args: argparse.Namespace, root: Path) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
         return EXIT_OK
-    print("model: " + result["model"] + "  tier=" + result["tier"] + "  effort=" + result["effort"]
+    effort_disp = result["effort"] if result["effort"] else "(none)"
+    print("model: " + result["model"] + "  tier=" + result["tier"] + "  effort=" + effort_disp
           + "  approval=" + ("required" if result["needs_approval"] else "no"))
     print("fallback: " + result["fallback"])
     if result["downgraded_from"]:
@@ -433,6 +486,7 @@ def _cmd_record(args: argparse.Namespace, root: Path) -> int:
         db,
         spec_name=args.spec or "",
         slice_id=args.slice or "",
+        repo=args.repo or "",
         lane=args.lane,
         size=args.size,
         model_id=args.model,
@@ -442,6 +496,16 @@ def _cmd_record(args: argparse.Namespace, root: Path) -> int:
         scenarios_total=args.scenarios_total,
         retries=args.retries,
         duration_sec=args.duration,
+        builder_sec=args.builder_sec,
+        started_at_utc=args.started or None,
+        ended_at_utc=args.ended or None,
+        usage_before_pct=args.usage_before,
+        usage_after_pct=args.usage_after,
+        tests_before=args.tests_before or "",
+        tests_after=args.tests_after or "",
+        pr_url=args.pr_url or "",
+        merge_sha=args.merge_sha or "",
+        retro_path=args.retro_path or "",
         estimated_cost_usd=cost,
         notes=args.notes or "",
     )
@@ -449,6 +513,27 @@ def _cmd_record(args: argparse.Namespace, root: Path) -> int:
         print(json.dumps({"db": str(db), "id": run_id}))
     else:
         print("recorded run " + str(run_id) + " in " + str(db))
+    return EXIT_OK
+
+
+def _cmd_update(args: argparse.Namespace, root: Path) -> int:
+    db = ledger.db_path(args.db, root)
+    fields: dict[str, Any] = {}
+    if args.pr_url is not None:
+        fields["pr_url"] = args.pr_url
+    if args.merge_sha is not None:
+        fields["merge_sha"] = args.merge_sha
+    if args.retries is not None:
+        fields["retries"] = args.retries
+    if args.retro_path is not None:
+        fields["retro_path"] = args.retro_path
+    if args.tests_after is not None:
+        fields["tests_after"] = args.tests_after
+    ledger.update_run(db, args.id, **fields)
+    if args.json:
+        print(json.dumps({"db": str(db), "id": args.id, "updated": sorted(fields)}))
+    else:
+        print("updated run " + str(args.id) + " in " + str(db))
     return EXIT_OK
 
 
@@ -490,6 +575,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--duration", type=float, default=None, help="duration in seconds")
     p_rec.add_argument("--cost", type=float, default=None, help="estimated cost in USD (default: registry estimate)")
     p_rec.add_argument("--notes", default="")
+    p_rec.add_argument("--repo", default="")
+    p_rec.add_argument("--started", default="", help="ISO start time (UTC)")
+    p_rec.add_argument("--ended", default="", help="ISO end time (UTC)")
+    p_rec.add_argument("--builder-sec", type=float, default=None, dest="builder_sec")
+    p_rec.add_argument("--usage-before", type=float, default=None, dest="usage_before")
+    p_rec.add_argument("--usage-after", type=float, default=None, dest="usage_after")
+    p_rec.add_argument("--tests-before", default="")
+    p_rec.add_argument("--tests-after", default="")
+    p_rec.add_argument("--pr-url", default="")
+    p_rec.add_argument("--merge-sha", default="")
+    p_rec.add_argument("--retro-path", default="")
+
+    p_up = sub.add_parser("update", help="fill in post-merge fields on an existing ledger row")
+    common(p_up)
+    p_up.add_argument("--db", type=Path, default=None)
+    p_up.add_argument("--id", type=int, required=True, help="ledger row id")
+    p_up.add_argument("--pr-url", default=None)
+    p_up.add_argument("--merge-sha", default=None)
+    p_up.add_argument("--retries", type=int, default=None)
+    p_up.add_argument("--retro-path", default=None)
+    p_up.add_argument("--tests-after", default=None)
     return parser
 
 
@@ -497,7 +603,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     root = (args.root or find_root()).resolve()
     handlers = {"validate": _cmd_validate, "list": _cmd_list, "resolve": _cmd_resolve,
-                "stats": _cmd_stats, "record": _cmd_record}
+                "stats": _cmd_stats, "record": _cmd_record, "update": _cmd_update}
     try:
         return handlers[args.command](args, root)
     except RegistryError as exc:
