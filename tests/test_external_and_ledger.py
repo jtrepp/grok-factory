@@ -21,6 +21,7 @@ from grok_factory import external, factory, ledger, registry
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 SPEC = ROOT / "examples" / "expense-tracker" / "spec.md"
+NOOP_TEST_CMD = sys.executable + ' -c "pass"'
 
 
 def cli(*args: str, cwd: Path = ROOT, env: dict[str, str] | None = None):
@@ -201,6 +202,7 @@ def test_failed_build_still_records_ledger_row(minimal_external_repo, tmp_path):
         [sys.executable, "-m", "grok_factory.factory", "run",
          "--repo", str(minimal_external_repo), "--branch", "cos/fail",
          "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
          "--db", str(db), "--json"],
         cwd=str(ROOT),
         env=dict(env, PYTHONPATH=str(SRC)),
@@ -278,6 +280,26 @@ def test_tests_unknown_when_pytest_not_runnable(tmp_path, monkeypatch):
     assert not ran
     assert summary == external.UNKNOWN_TESTS
     assert exit_code == 0
+
+
+def test_run_cancellable_drains_large_stdout_and_stderr(tmp_path):
+    script = tmp_path / "big_output.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdout.write('o' * 200000)\n"
+        "sys.stderr.write('e' * 200000)\n"
+    )
+    active: list[subprocess.Popen[str] | None] = [None]
+    res = external._run_cancellable(
+        [sys.executable, str(script)],
+        tmp_path,
+        None,
+        30,
+        active=active,
+    )
+    assert res["exit"] == 0
+    assert len(res["stdout"]) == 200000
+    assert len(res["stderr"]) == 200000
 
 
 def test_migration_idempotent_and_preserves_v1_rows(tmp_path):
@@ -446,6 +468,7 @@ def test_ledger_running_row_during_grok_then_finalized(minimal_external_repo, tm
         [sys.executable, "-m", "grok_factory.factory", "run",
          "--repo", str(minimal_external_repo), "--branch", "cos/lifecycle",
          "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
          "--db", str(db), "--json"],
         cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
         capture_output=True, text=True, timeout=300,
@@ -471,6 +494,7 @@ def test_heartbeat_updates_while_running(minimal_external_repo, tmp_path, monkey
         [sys.executable, "-m", "grok_factory.factory", "run",
          "--repo", str(minimal_external_repo), "--branch", "cos/hb",
          "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
          "--db", str(db), "--json"],
         cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
         capture_output=True, text=True, timeout=300,
@@ -526,6 +550,7 @@ def test_pacer_go_proceeds(minimal_external_repo, tmp_path, monkeypatch):
         [sys.executable, "-m", "grok_factory.factory", "run",
          "--repo", str(minimal_external_repo), "--branch", "cos/pacer-go",
          "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
          "--db", str(db), "--json"],
         cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
         capture_output=True, text=True, timeout=300,
@@ -548,6 +573,7 @@ def test_permission_denied_output_fails_despite_exit_zero(minimal_external_repo,
         [sys.executable, "-m", "grok_factory.factory", "run",
          "--repo", str(minimal_external_repo), "--branch", "cos/perm",
          "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
          "--db", str(db), "--json"],
         cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
         capture_output=True, text=True, timeout=300,
@@ -644,6 +670,7 @@ def test_sigterm_terminates_runner_promptly(minimal_external_repo, tmp_path):
         [sys.executable, "-m", "grok_factory.factory", "run",
          "--repo", str(minimal_external_repo), "--branch", "cos/sigterm",
          "--lane", "build", "--size", "S", "--brief", str(brief),
+         "--test-cmd", NOOP_TEST_CMD,
          "--db", str(db), "--json"],
         cwd=str(ROOT), env=dict(env, PYTHONPATH=str(SRC)),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
