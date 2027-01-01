@@ -1,0 +1,7 @@
+{
+  "rf8|grok-4.7|high": true,
+  "rf8|grok-4.7|medium": true,
+  "rf8|grok-4.7|low": false,
+  "gd1700|grok-4.7|high": false,
+  "gd1700|composer-2.5|": true
+}

@@ -1,0 +1,606 @@
+"""Grok 5 acceptance orchestration."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from grok_factory import registry as model_registry
+from grok_factory.acceptance.registry_scratch import build_scratch_registry
+from grok_factory.acceptance.scoring import (
+    checkout_paths_from_merge,
+    find_newest_session,
+    merge_changed_paths,
+    overlay_paths_for_scoring,
+    parse_usage_json,
+    run_score_commands,
+    scope_creep_files,
+)
+from grok_factory.acceptance.sweep import (
+    GROK5_MODEL,
+    PlannedRun,
+    RunOutcome,
+    StagedSweepPlanner,
+    default_model_efforts,
+    recommend_per_lane,
+)
+from grok_factory.acceptance.tasks import ACCEPTANCE_TASKS, AcceptanceTask, task_by_id
+from grok_factory.paths import find_root
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_MODEL_UNAVAILABLE = 3
+EXIT_ALREADY_DONE = 4
+EXIT_LOCKED = 5
+EXIT_PACER_NOGO = 6
+EXIT_BUDGET = 7
+
+PACER_SCRIPT = Path("/Users/jtrepp/grok_development/home-lab/scripts/usage_pacer.py")
+VERIFY_SERVED_SCRIPT = Path("/Users/jtrepp/grok_development/home-lab/scripts/verify_served_model.py")
+DEFAULT_WORKTREES = Path("/Users/jtrepp/grok_wt/g5-acceptance")
+DEFAULT_RESULTS = Path(".grok-factory/grok5-acceptance")
+PER_RUN_METER_CAP = 2.0
+DEFAULT_BUDGET_PCT = 12.0
+
+RunSubprocess = Callable[..., subprocess.CompletedProcess[str]]
+
+
+def list_grok_models(grok_bin: str = "grok") -> list[str] | None:
+    proc = subprocess.run([grok_bin, "models"], capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        return None
+    models: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        token = line.strip().split()[0] if line.strip() else ""
+        if token and not token.startswith("#"):
+            models.append(token)
+    return models
+
+
+def grok5_available(grok_bin: str = "grok") -> bool:
+    models = list_grok_models(grok_bin)
+    return models is not None and GROK5_MODEL in models
+
+
+def marker_path(results_dir: Path) -> Path:
+    return results_dir / "acceptance_complete.json"
+
+
+def load_marker(results_dir: Path) -> dict[str, Any] | None:
+    path = marker_path(results_dir)
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_marker(results_dir: Path, payload: dict[str, Any]) -> None:
+    results_dir.mkdir(parents=True, exist_ok=True)
+    marker_path(results_dir).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+class AcceptanceLock:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fd: int | None = None
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self._fd)
+            self._fd = None
+            return False
+        os.ftruncate(self._fd, 0)
+        os.write(self._fd, str(os.getpid()).encode())
+        return True
+
+    def release(self) -> None:
+        if self._fd is not None:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            os.close(self._fd)
+            self._fd = None
+
+
+def run_pacer_decide(python: str = sys.executable) -> tuple[bool, str]:
+    if not PACER_SCRIPT.is_file():
+        return True, "usage_pacer.py not found; proceeding"
+    proc = subprocess.run(
+        [python, str(PACER_SCRIPT), "--from-cli", "decide"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    try:
+        data = json.loads(proc.stdout)
+        if isinstance(data, dict) and "pools" in data:
+            uni = (data.get("pools") or {}).get("unified") or {}
+            go = bool(uni.get("go", data.get("go", True)))
+            return go, proc.stdout.strip()
+    except ValueError:
+        pass
+    first = out.split()[0].upper() if out.split() else ""
+    if first == "NO-GO":
+        return False, out.strip().splitlines()[0] if out.strip() else "NO-GO"
+    if first == "GO":
+        return True, out.strip().splitlines()[0] if out.strip() else "GO"
+    return proc.returncode == 0, out.strip()[:200]
+
+
+def read_meter_pct() -> float | None:
+    proc = subprocess.run(["grok", "usage", "--json"], capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+        pct = data.get("usedPercent")
+        return float(pct) if pct is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def served_model_probe(grok_bin: str, model: str, cwd: Path, sessions_root: Path) -> tuple[bool, str]:
+    session_id = uuid.uuid4().hex
+    cmd = [
+        grok_bin,
+        "-p",
+        "Reply with the word ok.",
+        "-m",
+        model,
+        "--effort",
+        "medium",
+        "--output-format",
+        "json",
+        "-s",
+        session_id,
+        "--cwd",
+        str(cwd),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=str(cwd))
+    if proc.returncode != 0:
+        return False, "grok probe failed: " + (proc.stderr or proc.stdout)[:300]
+    sid = session_id
+    found = find_newest_session(sessions_root, cwd=cwd, model=model)
+    if found:
+        sid = found
+    if not VERIFY_SERVED_SCRIPT.is_file():
+        return True, "verify_served_model.py missing; skipped"
+    verify = subprocess.run(
+        [sys.executable, str(VERIFY_SERVED_SCRIPT), "--session", sid, "--requested", model],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if verify.returncode != 0:
+        return False, verify.stderr or verify.stdout or "verify_served_model failed"
+    return True, sid
+
+
+def create_worktree(source: Path, base: str, dest: Path, branch: str) -> str | None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        subprocess.run(["git", "worktree", "remove", "--force", str(dest)], cwd=str(source), timeout=120)
+    proc = subprocess.run(
+        ["git", "worktree", "add", "-b", branch, str(dest), base],
+        cwd=str(source),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        return proc.stderr or proc.stdout
+    return None
+
+
+def run_factory_arm(
+    factory_root: Path,
+    registry_path: Path,
+    task: AcceptanceTask,
+    run: PlannedRun,
+    worktree: Path,
+    branch: str,
+    *,
+    dry_run: bool,
+    db_path: Path | None,
+) -> tuple[int, dict[str, Any]]:
+    brief = task.brief_path_for(factory_root)
+    cmd = [
+        sys.executable,
+        "-m",
+        "grok_factory",
+        "run",
+        "--repo",
+        str(worktree),
+        "--branch",
+        branch,
+        "--lane",
+        task.lane,
+        "--size",
+        task.size,
+        "--brief",
+        str(brief),
+        "--ledger",
+        "--slice",
+        "grok5-accept-"
+        + task.id
+        + "-"
+        + run.model
+        + (("-" + run.effort) if run.effort else ""),
+    ]
+    if task.score_commands:
+        cmd.extend(["--test-cmd", task.score_commands[0]])
+    if run.effort:
+        cmd.extend(["--effort", run.effort])
+    if dry_run:
+        cmd.append("--dry-run")
+    if db_path:
+        cmd.extend(["--db", str(db_path)])
+    env = dict(os.environ)
+    env["GROK_FACTORY_REGISTRY"] = str(registry_path)
+    env["GROK_FACTORY_ACCEPTANCE"] = "1"
+    env["PYTHONPATH"] = str(factory_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(cmd, cwd=str(factory_root), capture_output=True, text=True, timeout=7200, env=env)
+    meta: dict[str, Any] = {"cmd": cmd, "exit": proc.returncode}
+    if proc.stdout:
+        try:
+            meta["json"] = json.loads(proc.stdout)
+        except ValueError:
+            meta["stdout"] = proc.stdout[-2000:]
+    return proc.returncode, meta
+
+
+def runner_command_line(
+    factory_root: Path,
+    registry_path: Path,
+    task: AcceptanceTask,
+    run: PlannedRun,
+    worktree: Path,
+    branch: str,
+) -> str:
+    brief = task.brief_path_for(factory_root)
+    cmd: list[str] = [
+        sys.executable,
+        "-m",
+        "grok_factory",
+        "run",
+        "--repo",
+        str(worktree),
+        "--branch",
+        branch,
+        "--lane",
+        task.lane,
+        "--size",
+        task.size,
+        "--brief",
+        str(brief),
+        "--test-cmd",
+        task.score_commands[0] if task.score_commands else "true",
+        "--slice",
+        "grok5-accept-"
+        + task.id
+        + "-"
+        + run.model
+        + (("-" + run.effort) if run.effort else ""),
+        "--ledger",
+    ]
+    if run.effort:
+        cmd.extend(["--effort", run.effort])
+    env = (
+        "GROK_FACTORY_REGISTRY="
+        + shlex.quote(str(registry_path))
+        + " GROK_FACTORY_ACCEPTANCE=1"
+    )
+    return env + " " + " ".join(shlex.quote(c) for c in cmd)
+
+
+def execute_acceptance(
+    *,
+    factory_root: Path,
+    results_dir: Path,
+    worktrees_dir: Path,
+    dry_run: bool = False,
+    force: bool = False,
+    budget_pct: float = DEFAULT_BUDGET_PCT,
+    candidate_replace: str | None = None,
+    simulate: dict[tuple[str, str, str], bool] | None = None,
+    grok_bin: str = "grok",
+    quiet: bool = False,
+) -> int:
+    tasks = list(ACCEPTANCE_TASKS)
+    task_ids = [t.id for t in tasks]
+    models = default_model_efforts(replace_grok5_with=candidate_replace)
+    lanes = sorted({t.lane for t in tasks})
+    planner = StagedSweepPlanner(task_ids, models)
+    outcomes: list[RunOutcome] = []
+    meter_start = read_meter_pct()
+    registry_dir = results_dir / "scratch-registries"
+    comparison: list[dict[str, Any]] = []
+
+    def log(msg: str) -> None:
+        if not quiet:
+            print(msg)
+
+    if simulate is not None and dry_run:
+        order = planner.simulate_all(simulate)
+        stage = 0
+        for run in order:
+            task = task_by_id(run.task_id)
+            assert task
+            reg = registry_dir / f"{run.task_id}-{run.model}-{run.effort or 'none'}.json"
+            build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
+            wt = worktrees_dir / "dry-run" / run.task_id / run.model / (run.effort or "none")
+            branch = "g5-dry/" + run.task_id
+            line = runner_command_line(factory_root, reg, task, run, wt, branch)
+            passed = simulate.get(run.key, False)
+            follow = planner.mark_complete(run, passed)
+            log(f"stage run: task={run.task_id} model={run.model} effort={run.effort or '(none)'} pass={passed}")
+            log("  " + line)
+            if follow:
+                log("  follow-ups: " + ", ".join(f"{f.model}/{f.effort or 'none'}" for f in follow))
+            comparison.append({
+                "task": run.task_id,
+                "lane": task.lane,
+                "model": run.model,
+                "effort": run.effort or "",
+                "pass": passed,
+            })
+        rec = recommend_per_lane(outcomes, lanes=lanes)
+        for row in comparison:
+            if task_by_id(row["task"]):
+                row["lane"] = task_by_id(row["task"]).lane  # type: ignore
+        _write_reports(results_dir, comparison, rec, dry_run=True, planner=planner)
+        return EXIT_OK
+
+    if dry_run:
+        while planner.pending():
+            run = planner.pending()[0]
+            task = task_by_id(run.task_id)
+            if not task:
+                planner.mark_complete(run, False)
+                continue
+            reg = registry_dir / f"{run.task_id}-{run.model}.json"
+            build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
+            wt = worktrees_dir / run.task_id / run.model
+            branch = "g5-dry/" + run.task_id + "/" + uuid.uuid4().hex[:8]
+            log(runner_command_line(factory_root, reg, task, run, wt, branch))
+            planner.mark_complete(run, True)
+        _write_reports(results_dir, comparison, recommend_per_lane(outcomes, lanes=lanes), dry_run=True, planner=planner)
+        return EXIT_OK
+
+    go, pacer_detail = run_pacer_decide()
+    if not go:
+        log("pacer NO-GO: " + pacer_detail)
+        return EXIT_PACER_NOGO
+
+    sessions_root = Path.home() / ".grok" / "agent-host" / "sessions"
+    ok, detail = served_model_probe(grok_bin, GROK5_MODEL, factory_root, sessions_root)
+    if not ok:
+        log("served-model check failed: " + detail)
+        return EXIT_FAILED
+    log("served-model ok: session " + detail)
+
+    db_path = factory_root / ".grok-factory" / "runs.db"
+    start_budget = meter_start or 0.0
+
+    while planner.pending():
+        if meter_start is not None:
+            now = read_meter_pct()
+            if now is not None and now - start_budget >= budget_pct:
+                log(f"budget stop: meter moved {now - start_budget:.2f} pts (cap {budget_pct})")
+                return EXIT_BUDGET
+        run = planner.pending()[0]
+        task = task_by_id(run.task_id)
+        if not task:
+            planner.mark_complete(run, False)
+            continue
+        before = read_meter_pct()
+        reg = registry_dir / f"{run.task_id}-{run.model}-{run.effort or 'x'}.json"
+        build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
+        branch = "g5-accept/" + task.id + "/" + run.model.replace(".", "-") + ("/" + run.effort if run.effort else "")
+        wt = worktrees_dir / task.id / run.model / (run.effort or "base")
+        err = create_worktree(task.repo, task.base_commit, wt, branch)
+        if err:
+            log("worktree: " + err)
+            planner.mark_complete(run, False)
+            continue
+        code, meta = run_factory_arm(
+            factory_root, reg, task, run, wt, branch, dry_run=False, db_path=db_path,
+        )
+        overlay = overlay_paths_for_scoring(task)
+        checkout_paths_from_merge(wt, task.repo, task.merge_commit, overlay)
+        score_ok, score_out = run_score_commands(task.score_commands, wt)
+        creep = scope_creep_files(task, wt)
+        after = read_meter_pct()
+        if before is not None and after is not None and after - before > PER_RUN_METER_CAP:
+            log(f"per-run meter cap exceeded: {after - before:.2f} > {PER_RUN_METER_CAP}")
+            return EXIT_BUDGET
+        passed = score_ok and code == 0
+        session_id = find_newest_session(sessions_root, cwd=wt, model=run.model)
+        served_ok = True
+        if session_id and VERIFY_SERVED_SCRIPT.is_file():
+            v = subprocess.run(
+                [sys.executable, str(VERIFY_SERVED_SCRIPT), "--session", session_id, "--requested", run.model],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            served_ok = v.returncode == 0
+        tokens = parse_usage_json(sessions_root / session_id) if session_id else {}
+        outcome = RunOutcome(
+            task_id=task.id,
+            model=run.model,
+            effort=run.effort,
+            passed=passed and served_ok,
+            lane=task.lane,
+            scope_creep_files=creep,
+            builder_sec=(meta.get("json") or {}).get("builder_sec"),
+            usage_delta=(after - before) if before is not None and after is not None else None,
+            review_rounds=0,
+            tokens=tokens,
+        )
+        outcomes.append(outcome)
+        comparison.append({
+            "task": task.id,
+            "lane": task.lane,
+            "model": run.model,
+            "effort": run.effort or "",
+            "pass": outcome.passed,
+            "scope_creep_count": len(creep),
+            "usage_delta": outcome.usage_delta,
+            "builder_sec": outcome.builder_sec,
+            "review_rounds": 0,
+            "served_verified": served_ok,
+        })
+        planner.mark_complete(run, outcome.passed)
+        subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=str(task.repo), timeout=120)
+
+    rec = recommend_per_lane(outcomes, lanes=lanes)
+    draft = _draft_lane_registry(rec)
+    payload = {
+        "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "outcomes": [o.__dict__ for o in outcomes],
+        "recommendations": rec,
+        "draft_lanes": draft,
+    }
+    write_marker(results_dir, payload)
+    _write_reports(results_dir, comparison, rec, dry_run=False, planner=planner, draft=draft)
+    return EXIT_OK if all(o.passed for o in outcomes) else EXIT_FAILED
+
+
+def _draft_lane_registry(rec: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    lanes: dict[str, Any] = {}
+    for lane, row in rec.items():
+        if not row.get("model"):
+            continue
+        lanes[lane] = {
+            "primary": row["model"],
+            "effort": row.get("effort"),
+            "status": "pending-acceptance",
+            "note": "draft from grok5 acceptance; not applied to config/model_registry.json",
+        }
+    return {"lanes": lanes}
+
+
+def _write_reports(
+    results_dir: Path,
+    comparison: list[dict[str, Any]],
+    recommendations: dict[str, dict[str, Any]],
+    *,
+    dry_run: bool,
+    planner: StagedSweepPlanner,
+    draft: dict[str, Any] | None = None,
+) -> None:
+    results_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "dry_run": dry_run,
+        "comparison": comparison,
+        "recommendations": recommendations,
+        "sweep_results": {f"{k[0]}|{k[1]}|{k[2]}": v for k, v in planner.results.items()},
+        "draft_registry": draft or {},
+    }
+    (results_dir / "comparison.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    lines = ["| task | lane | model | effort | pass | usage Δ | scope creep |", "| --- | --- | --- | --- | --- | --- | --- |"]
+    for row in comparison:
+        lines.append(
+            "| {task} | {lane} | {model} | {effort} | {pass} | {usage_delta} | {scope_creep_count} |".format(
+                usage_delta=row.get("usage_delta", ""),
+                scope_creep_count=row.get("scope_creep_count", ""),
+                **{k: row.get(k, "") for k in ("task", "lane", "model", "effort", "pass")},
+            )
+        )
+    lines.append("")
+    lines.append("## Per-lane recommendations")
+    for lane, row in recommendations.items():
+        lines.append(f"- **{lane}**: {row}")
+    (results_dir / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Grok 5 beta acceptance replay harness")
+    p.add_argument("--root", type=Path, default=None, help="grok-factory root")
+    p.add_argument("--results-dir", type=Path, default=None)
+    p.add_argument("--worktrees-dir", type=Path, default=DEFAULT_WORKTREES)
+    p.add_argument("--if-available", action="store_true", help="exit 0 quietly when grok-5-beta is absent")
+    p.add_argument("--force", action="store_true", help="re-run even if completion marker exists")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--budget-pct", type=float, default=DEFAULT_BUDGET_PCT)
+    p.add_argument("--candidate", default="", help="dry-run: treat this model as the grok-5 effort sweep stand-in")
+    p.add_argument("--simulate", type=Path, default=None, help="JSON map of task|model|effort -> bool for dry-run sweep proof")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--grok-bin", default="grok")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    factory_root = (args.root or find_root()).resolve()
+    results_dir = (args.results_dir or (factory_root / DEFAULT_RESULTS)).resolve()
+    lock = AcceptanceLock(results_dir / ".acceptance.lock")
+
+    if not args.dry_run and not grok5_available(args.grok_bin):
+        if args.if_available:
+            print("grok-5-beta not available")
+            return EXIT_OK
+        print("grok-5-beta is not listed by `grok models`; exiting without spending usage.", file=sys.stderr)
+        return EXIT_MODEL_UNAVAILABLE
+
+    if args.if_available and not args.force:
+        if load_marker(results_dir):
+            if not args.quiet:
+                print("acceptance already completed")
+            return EXIT_OK
+
+    if not args.dry_run:
+        if not args.force and load_marker(results_dir):
+            print("acceptance already completed (use --force)", file=sys.stderr)
+            return EXIT_ALREADY_DONE
+        if not lock.acquire():
+            print("another acceptance run holds the lock", file=sys.stderr)
+            return EXIT_LOCKED
+
+    simulate_map: dict[tuple[str, str, str], bool] | None = None
+    if args.simulate:
+        raw = json.loads(args.simulate.read_text(encoding="utf-8"))
+        simulate_map = {}
+        for key, val in raw.items():
+            parts = key.split("|")
+            if len(parts) == 3:
+                simulate_map[(parts[0], parts[1], parts[2])] = bool(val)
+
+    try:
+        code = execute_acceptance(
+            factory_root=factory_root,
+            results_dir=results_dir,
+            worktrees_dir=args.worktrees_dir,
+            dry_run=args.dry_run,
+            force=args.force,
+            budget_pct=args.budget_pct,
+            candidate_replace=args.candidate or None,
+            simulate=simulate_map,
+            grok_bin=args.grok_bin,
+            quiet=args.quiet and args.if_available,
+        )
+    finally:
+        if not args.dry_run and lock._fd is not None:
+            lock.release()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

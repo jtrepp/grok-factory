@@ -1,0 +1,232 @@
+"""Grok 5 acceptance harness tests (no real models)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from grok_factory import registry
+from grok_factory.acceptance import harness
+from grok_factory.acceptance.registry_scratch import build_scratch_registry
+from grok_factory.acceptance.scoring import (
+    checkout_paths_from_merge,
+    overlay_paths_for_scoring,
+    run_score_commands,
+    scope_creep_files,
+)
+from grok_factory.acceptance.sweep import GROK5_MODEL, PlannedRun, StagedSweepPlanner, default_model_efforts
+from grok_factory.acceptance.tasks import AcceptanceTask
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+SCRIPT = ROOT / "scripts" / "grok5_acceptance.py"
+PY = sys.executable
+
+
+def _cli(*args: str, env: dict[str, str] | None = None, cwd: Path = ROOT):
+    full = dict(os.environ, PYTHONPATH=str(SRC), PYTHONDONTWRITEBYTECODE="1")
+    full.update(env or {})
+    return subprocess.run([PY, str(SCRIPT), *args], cwd=str(cwd), env=full, capture_output=True, text=True, timeout=120)
+
+
+def _fake_grok_bin(tmp_path: Path, models: list[str], echo_decide: str = "GO") -> Path:
+    grok = tmp_path / "grok"
+    grok.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+            if cmd == "models":
+                print("\\n".join({models!r}))
+                sys.exit(0)
+            if cmd == "usage":
+                print(json.dumps({{"usedPercent": 10.0}}))
+                sys.exit(0)
+            if cmd == "-p":
+                print('{{"ok":true}}')
+                sys.exit(0)
+            sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    grok.chmod(grok.stat().st_mode | stat.S_IEXEC)
+    return grok
+
+
+def _init_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tests"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "tests"], cwd=repo, check=True)
+    merge = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    return repo
+
+
+def test_grok5_unavailable_exit_3(tmp_path):
+    grok = _fake_grok_bin(tmp_path, ["grok-4.7"])
+    proc = _cli("--grok-bin", str(grok), "--root", str(ROOT))
+    assert proc.returncode == harness.EXIT_MODEL_UNAVAILABLE
+
+
+def test_if_available_zero_when_absent(tmp_path):
+    grok = _fake_grok_bin(tmp_path, ["grok-4.7"])
+    proc = _cli("--if-available", "--grok-bin", str(grok), "--root", str(ROOT))
+    assert proc.returncode == 0
+    assert "grok-5-beta not available" in proc.stdout
+
+
+def test_staged_sweep_step_down_and_max_only_after_high_fail():
+    models = default_model_efforts()
+    planner = StagedSweepPlanner(["t1"], models)
+    high = PlannedRun("t1", GROK5_MODEL, "high")
+    assert high in planner.pending()
+    planner.mark_complete(high, True)
+    assert PlannedRun("t1", GROK5_MODEL, "medium") in planner.pending()
+    planner.mark_complete(PlannedRun("t1", GROK5_MODEL, "medium"), True)
+    assert PlannedRun("t1", GROK5_MODEL, "low") in planner.pending()
+
+    planner2 = StagedSweepPlanner(["t2"], models)
+    h2 = PlannedRun("t2", GROK5_MODEL, "high")
+    planner2.mark_complete(h2, False)
+    assert PlannedRun("t2", GROK5_MODEL, "max") in planner2.pending()
+    assert PlannedRun("t2", GROK5_MODEL, "medium") not in planner2.pending()
+
+    planner3 = StagedSweepPlanner(["t3"], models)
+    hf = PlannedRun("t3", "grok-4.7", "high")
+    planner3.mark_complete(hf, False)
+    assert not any(r.model == "grok-4.7" and r.effort == "max" for r in planner3.pending())
+
+
+def test_composer_runs_once_without_effort_ladder():
+    models = default_model_efforts()
+    planner = StagedSweepPlanner(["t1"], models)
+    comp = PlannedRun("t1", "composer-2.5", "")
+    assert comp in planner.pending()
+    planner.mark_complete(comp, True)
+    assert not any(r.model == "composer-2.5" for r in planner.pending())
+
+
+def test_scratch_registry_routes_candidate(tmp_path):
+    reg = build_scratch_registry(ROOT, lane="build-infra", model_id="grok-4.7", dest=tmp_path / "r.json")
+    data = json.loads(reg.read_text())
+    route = registry.resolve_route("build-infra", "M", registry=data, allow_pending_models=True)
+    assert route["model"] == "grok-4.7"
+
+
+def test_dry_run_simulate_with_grok47_candidate(tmp_path):
+    sim = tmp_path / "sim.json"
+    sim.write_text(
+        json.dumps(
+            {
+                "t1|grok-4.7|high": True,
+                "t1|grok-4.7|medium": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    results = tmp_path / "results"
+    code = harness.execute_acceptance(
+        factory_root=ROOT,
+        results_dir=results,
+        worktrees_dir=tmp_path / "wt",
+        dry_run=True,
+        candidate_replace="grok-4.7",
+        simulate={
+            ("t1", "grok-4.7", "high"): True,
+            ("t1", "grok-4.7", "medium"): False,
+        },
+    )
+    assert code == 0
+    assert (results / "comparison.json").is_file()
+
+
+def test_lock_and_idempotent_if_available(tmp_path, monkeypatch):
+    grok = _fake_grok_bin(tmp_path, ["grok-5-beta"])
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "acceptance_complete.json").write_text('{"done": true}', encoding="utf-8")
+    proc = _cli(
+        "--if-available",
+        "--quiet",
+        "--grok-bin",
+        str(grok),
+        "--root",
+        str(ROOT),
+        "--results-dir",
+        str(results),
+    )
+    assert proc.returncode == 0
+
+    lock = harness.AcceptanceLock(results / ".acceptance.lock")
+    assert lock.acquire()
+    try:
+        proc2 = _cli(
+            "--grok-bin",
+            str(grok),
+            "--root",
+            str(ROOT),
+            "--results-dir",
+            str(results),
+        )
+        assert proc2.returncode == harness.EXIT_ALREADY_DONE or proc2.returncode == harness.EXIT_LOCKED
+    finally:
+        lock.release()
+
+
+def test_scoring_overlay_tmp_repo(tmp_path):
+    repo = _init_repo(tmp_path)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD~1"], cwd=repo, text=True).strip()
+    merge = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    task = AcceptanceTask(
+        id="mini",
+        repo=repo,
+        base_commit=base,
+        merge_commit=merge,
+        lane="build-infra",
+        size="M",
+        brief_name="x.md",
+        score_commands=(sys.executable + " -m pytest -q tests/test_app.py",),
+    )
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "worktree", "add", "--detach", str(wt), base], cwd=repo, check=True)
+    overlay = overlay_paths_for_scoring(task)
+    checkout_paths_from_merge(wt, repo, merge, overlay)
+    ok, _ = run_score_commands(task.score_commands, wt)
+    assert ok
+    subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, check=True)
+
+
+def test_dry_run_does_not_touch_live_ledger(tmp_path, monkeypatch):
+    db = tmp_path / "runs.db"
+    monkeypatch.setenv("GROK_FACTORY_LEDGER_DB", str(db))
+    harness.execute_acceptance(
+        factory_root=ROOT,
+        results_dir=tmp_path / "res",
+        worktrees_dir=tmp_path / "wt",
+        dry_run=True,
+        simulate={("rf8", GROK5_MODEL, "high"): True},
+    )
+    assert not db.exists()
+
+
+def test_budget_stop_constant():
+    assert harness.PER_RUN_METER_CAP == 2.0
+    assert harness.DEFAULT_BUDGET_PCT == 12.0

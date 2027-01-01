@@ -362,6 +362,57 @@ python3 -m grok_factory.verify --suite <suite> --write-manifest
 Each scenario has `id`, `invariant`, `slice`, `existing()` and
 `pilot(engine)`. See `holdouts/expense-tracker/scenarios.py`.
 
+## Grok 5 acceptance (day-one)
+
+`grok-5-beta` is registered in `config/model_registry.json` with
+`status: pending-acceptance` (including `effort_acceptance` for **high** and
+**max**). While pending, normal routing and included-tier fallbacks never pick
+it; acceptance replays override the lane primary via a scratch registry and
+`GROK_FACTORY_ACCEPTANCE=1`.
+
+Full acceptance (pacer, served-model probe, six replay tasks, staged effort
+sweep, ledger rows tagged `grok5-accept-*` in `slice_id`):
+
+```bash
+python3 scripts/grok5_acceptance.py
+```
+
+**Watch routine** (safe every 30 minutes; exits 0 when the model is absent or
+already finished; uses a lock so two runs never overlap):
+
+```bash
+python3 scripts/grok5_acceptance.py --if-available --quiet
+```
+
+Dry-run the sweep logic (no models, worktrees, or ledger) with `grok-4.7` as
+the effort under test:
+
+```bash
+python3 scripts/grok5_acceptance.py --dry-run --candidate grok-4.7 \
+  --simulate tests/fixtures/grok5_sweep_simulate.json
+```
+
+Defaults: `--budget-pct 12` weekly meter points for the whole harness, and a
+**2 point** per-run stop if a single replay moves the meter more than that.
+Results land under `.grok-factory/grok5-acceptance/` (gitignored). Replay
+worktrees default to `/Users/jtrepp/grok_wt/g5-acceptance/`.
+
+Scoring uses the test files from each task's **merge** commit overlaid onto the
+post-build worktree so pass/fail matches the known-good PR tests, not whatever
+new tests the model added.
+
+Acceptance ledger rows may look like factory slice launches to home-lab
+`invariant_check`; they are tagged in `slice_id` with `grok5-accept-` for
+filtering.
+
+| Exit | Meaning |
+| --- | --- |
+| 3 | `grok-5-beta` not on `grok models` |
+| 4 | already completed (use `--force`) |
+| 5 | lock held |
+| 6 | usage pacer NO-GO |
+| 7 | meter budget stop |
+
 ## Exit codes
 
 | Code | Meaning |
@@ -369,7 +420,7 @@ Each scenario has `id`, `invariant`, `slice`, `existing()` and
 | 0 | passed |
 | 1 | a check, test, or stage failed, or the run stopped at a gate |
 | 2 | usage error |
-| 3 | holdout manifest integrity failure |
+| 3 | holdout manifest integrity failure (verify) or grok-5 unavailable (acceptance script) |
 
 ## Built with
 

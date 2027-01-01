@@ -30,6 +30,8 @@ from grok_factory.paths import find_root
 TIERS = ("included", "frontier", "local")
 SIZES = ("S", "M", "L")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+MODEL_STATUSES = ("active", "pending-acceptance")
+DEFAULT_MODEL_STATUS = "active"
 LANE_CAPABILITY = {
     "spec": "spec",
     "build": "build",
@@ -131,6 +133,20 @@ def validate_registry(data: Any) -> list[str]:
         cost = m.get("cost_per_slice_usd_est", 0.0)
         if not _is_number(cost) or cost < 0:
             errors.append(where + ".cost_per_slice_usd_est must be a number >= 0")
+        status = m.get("status", DEFAULT_MODEL_STATUS)
+        if status not in MODEL_STATUSES:
+            errors.append(where + ".status is " + repr(status) + "; use one of " + ", ".join(MODEL_STATUSES))
+        effort_acc = m.get("effort_acceptance")
+        if effort_acc is not None:
+            if not isinstance(effort_acc, dict) or not effort_acc:
+                errors.append(where + ".effort_acceptance must be a non-empty object when set")
+            elif isinstance(efforts, list):
+                for ek, ev in effort_acc.items():
+                    if ek not in efforts:
+                        errors.append(where + ".effort_acceptance key " + repr(ek) + " is not in effort_levels")
+                    if ev not in MODEL_STATUSES:
+                        errors.append(where + ".effort_acceptance." + str(ek) + " is " + repr(ev)
+                                      + "; use one of " + ", ".join(MODEL_STATUSES))
 
     def model_ok(mid: Any) -> bool:
         return isinstance(mid, str) and isinstance(models.get(mid), dict)
@@ -229,6 +245,16 @@ def grok_effort_for_model(
     return effort, True
 
 
+def model_routable(model: dict[str, Any] | None, *, allow_pending: bool = False) -> bool:
+    """False when a model must not be picked by routing or included-tier fallback."""
+    if not model or not isinstance(model, dict):
+        return False
+    status = model.get("status", DEFAULT_MODEL_STATUS)
+    if status == "pending-acceptance" and not allow_pending:
+        return False
+    return True
+
+
 def _fit_effort(effort: str, supported: list[str], supports: bool = True) -> str:
     """Lower the effort to the highest level the model supports, if needed."""
     if not supports:
@@ -241,13 +267,29 @@ def _fit_effort(effort: str, supported: list[str], supports: bool = True) -> str
     return lower[-1] if lower else order[0]
 
 
-def _included_alternative(data: dict[str, Any], lane_cfg: dict[str, Any], capability: str,
-                          exclude: str) -> str | None:
+def _included_alternative(
+    data: dict[str, Any],
+    lane_cfg: dict[str, Any],
+    capability: str,
+    exclude: str,
+    *,
+    allow_pending: bool = False,
+) -> str | None:
     models = data["models"]
     candidates = [lane_cfg["fallback"], lane_cfg["primary"], *sorted(models)]
+    seen: set[str] = set()
     for mid in candidates:
+        if mid in seen:
+            continue
+        seen.add(mid)
         m = models.get(mid)
-        if mid != exclude and m and m["tier"] == "included" and capability in m["capabilities"]:
+        if (
+            mid != exclude
+            and m
+            and m["tier"] == "included"
+            and capability in m["capabilities"]
+            and model_routable(m, allow_pending=allow_pending)
+        ):
             return mid
     return None
 
@@ -258,6 +300,7 @@ def resolve_route(
     allow_frontier: bool = False,
     prefer_local: bool = False,
     registry: dict[str, Any] | None = None,
+    allow_pending_models: bool = False,
 ) -> dict[str, Any]:
     """Pick the model for one lane and slice size.
 
@@ -290,7 +333,11 @@ def resolve_route(
         local = None
         for mid in [cfg["primary"], cfg["fallback"], *sorted(models)]:
             m = models[mid]
-            if m["tier"] == "local" and capability in m["capabilities"]:
+            if (
+                m["tier"] == "local"
+                and capability in m["capabilities"]
+                and model_routable(m, allow_pending=allow_pending_models)
+            ):
                 local = mid
                 break
         if local:
@@ -305,8 +352,22 @@ def resolve_route(
     downgraded_from = None
     needs_approval = False
     model = models[chosen]
+    if not model_routable(model, allow_pending=allow_pending_models):
+        alt = _included_alternative(
+            data, cfg, capability, exclude=chosen, allow_pending=allow_pending_models,
+        )
+        if alt:
+            downgraded_from = chosen
+            chosen = alt
+            fallback = cfg["fallback"] if cfg["fallback"] != alt else cfg["primary"]
+            reasons.append(
+                chosen + " replaces " + downgraded_from + " because that model is pending acceptance"
+            )
+            model = models[chosen]
     if model["tier"] == "frontier" and not allow_frontier:
-        alt = _included_alternative(data, cfg, capability, exclude=chosen)
+        alt = _included_alternative(
+            data, cfg, capability, exclude=chosen, allow_pending=allow_pending_models,
+        )
         if alt:
             downgraded_from = chosen
             chosen = alt
