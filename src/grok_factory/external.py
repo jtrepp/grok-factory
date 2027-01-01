@@ -68,14 +68,6 @@ def effort_passed_to_grok(grok_cmd: list[str]) -> str:
     return grok_cmd[idx + 1] if idx + 1 < len(grok_cmd) else ""
 
 
-def _pipe_text(chunk: str | bytes | None) -> str:
-    if not chunk:
-        return ""
-    if isinstance(chunk, bytes):
-        return chunk.decode(errors="replace")
-    return chunk
-
-
 def _terminate_subprocess(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -101,7 +93,6 @@ def _run_cancellable(
     *,
     active: list[subprocess.Popen[str] | None],
 ) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
     proc: subprocess.Popen[str] | None = None
     try:
         proc = subprocess.Popen(
@@ -114,43 +105,22 @@ def _run_cancellable(
             start_new_session=True,
         )
         active[0] = proc
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
-        while True:
-            remaining = deadline - time.monotonic()
-            rc = proc.poll()
-            if rc is not None:
-                try:
-                    out, err = proc.communicate(timeout=max(remaining, 0.01))
-                except subprocess.TimeoutExpired:
-                    out, err = "", ""
-                stdout_parts.append(_pipe_text(out))
-                stderr_parts.append(_pipe_text(err))
-                return {
-                    "cmd": cmd,
-                    "exit": rc,
-                    "stdout": "".join(stdout_parts),
-                    "stderr": "".join(stderr_parts),
-                }
-            if remaining <= 0:
-                _terminate_subprocess(proc)
-                try:
-                    out, err = proc.communicate(timeout=1)
-                except subprocess.TimeoutExpired as exc:
-                    out, err = exc.stdout, exc.stderr
-                stdout_parts.append(_pipe_text(out))
-                stderr_parts.append(_pipe_text(err))
-                return {
-                    "cmd": cmd,
-                    "exit": 127,
-                    "stdout": "".join(stdout_parts),
-                    "stderr": "TimeoutExpired: command timed out",
-                }
-            try:
-                proc.communicate(timeout=min(0.05, remaining))
-            except subprocess.TimeoutExpired as exc:
-                stdout_parts.append(_pipe_text(exc.stdout))
-                stderr_parts.append(_pipe_text(exc.stderr))
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_subprocess(proc)
+            return {
+                "cmd": cmd,
+                "exit": 127,
+                "stdout": "",
+                "stderr": "TimeoutExpired: command timed out",
+            }
+        return {
+            "cmd": cmd,
+            "exit": proc.returncode if proc.returncode is not None else 127,
+            "stdout": stdout or "",
+            "stderr": stderr or "",
+        }
     except OSError as exc:
         if proc is not None and proc.poll() is None:
             _terminate_subprocess(proc)

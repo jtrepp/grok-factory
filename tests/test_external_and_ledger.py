@@ -302,6 +302,49 @@ def test_run_cancellable_drains_large_stdout_and_stderr(tmp_path):
     assert len(res["stderr"]) == 200000
 
 
+def test_run_cancellable_staged_flush_stdout_stderr(tmp_path):
+    script = tmp_path / "staged_output.py"
+    script.write_text(
+        "import sys, time\n"
+        "sys.stdout.write('abc')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.2)\n"
+        "sys.stdout.write('def')\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.write('12')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(0.2)\n"
+        "sys.stderr.write('34')\n"
+        "sys.stderr.flush()\n"
+    )
+    active: list[subprocess.Popen[str] | None] = [None]
+    res = external._run_cancellable(
+        [sys.executable, str(script)],
+        tmp_path,
+        None,
+        30,
+        active=active,
+    )
+    assert res["exit"] == 0
+    assert res["stdout"] == "abcdef"
+    assert res["stderr"] == "1234"
+
+
+def test_run_cancellable_timeout_returns_127(tmp_path):
+    script = tmp_path / "slow.py"
+    script.write_text("import time\ntime.sleep(10)\n")
+    active: list[subprocess.Popen[str] | None] = [None]
+    res = external._run_cancellable(
+        [sys.executable, str(script)],
+        tmp_path,
+        None,
+        1,
+        active=active,
+    )
+    assert res["exit"] == 127
+    assert res["stderr"] == "TimeoutExpired: command timed out"
+
+
 def test_migration_idempotent_and_preserves_v1_rows(tmp_path):
     db = tmp_path / "runs.db"
     ledger.create_v1_database(db)
