@@ -296,8 +296,13 @@ python3 -m grok_factory registry update --id 9 --pr-url https://github.com/org/r
   --merge-sha 20f70e0 --retries 0 --retro-path retros/pr3.md --tests-after "181 passed"
 ```
 
-Dry runs never write to the ledger. `--db PATH` or `GROK_FACTORY_LEDGER_DB`
-moves the database.
+Dry runs never write to the ledger. External runs insert a `running` row before
+`grok` starts (and before baseline tests), refresh `heartbeat_at_utc` about every
+60 seconds while the build runs, then update that same row to `completed` or
+`failed` when the run ends. Branch checkout refusals record `refused` without
+starting a build. Rows with `status=running` are excluded from `registry
+stats` so an in-flight build is not counted as a failure. `--db PATH` or
+`GROK_FACTORY_LEDGER_DB` moves the database.
 
 ```bash
 python3 -m grok_factory registry stats
@@ -328,8 +333,21 @@ compatibility. New setups should edit `config/model_registry.json`, or point
 
 Set `GROK_FACTORY_PACER` to any command that prints JSON
 (`{"go": true, "pct_used": 40}`) or text starting with `GO` or `NO-GO`.
-A real run stops on `NO-GO`, and also stops if the hook is configured but
-its output cannot be read. With no hook, the factory proceeds and says so.
+Spec-based runs stop on `NO-GO`, and also stop if the hook is configured but
+its output cannot be read. External-repo runs use the same hook before touching
+the target branch: `NO-GO` leaves the repo unchanged and writes no launched
+run. If the meter cannot be read on an external run, the factory proceeds for
+one slice and prints a clear warning. With no hook, the factory proceeds and
+says so.
+
+## Grok permission mode (external and spec runs)
+
+`grok` headless builds need an explicit permission mode when you want
+unattended writes. External and spec runs accept `--permission-mode`
+(`acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) with default
+`acceptEdits`, or set `GROK_FACTORY_PERMISSION_MODE`. If `grok` prints
+`permission required:` and `headless run cannot ask for approval`, the run is
+marked failed even when the CLI exits 0.
 
 ## Writing a holdout suite
 

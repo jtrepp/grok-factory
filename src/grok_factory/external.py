@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import sqlite3
 import shlex
 import shutil
@@ -28,6 +29,24 @@ EXIT_FAILED = 1
 EXIT_USAGE = 2
 
 UNKNOWN_TESTS = "unknown"
+
+VALID_PERMISSION_MODES = frozenset({"acceptEdits", "auto", "dontAsk", "bypassPermissions"})
+
+
+def resolve_permission_mode(explicit: str = "") -> str:
+    mode = (explicit or os.environ.get("GROK_FACTORY_PERMISSION_MODE", "")).strip()
+    if not mode:
+        return "acceptEdits"
+    if mode not in VALID_PERMISSION_MODES:
+        raise ValueError(
+            "invalid permission mode " + mode + "; use one of: " + ", ".join(sorted(VALID_PERMISSION_MODES))
+        )
+    return mode
+
+
+def grok_headless_permission_denied(stdout: str, stderr: str) -> bool:
+    combined = ((stdout or "") + (stderr or "")).lower()
+    return "permission required:" in combined and "headless run cannot ask for approval" in combined
 
 
 def _run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None, timeout: int = 1800) -> dict[str, Any]:
@@ -265,6 +284,7 @@ def build_grok_command(
     cwd: Path,
     supports_effort: bool,
     deny: list[str] | None = None,
+    permission_mode: str = "acceptEdits",
 ) -> list[str]:
     cmd = [
         "grok",
@@ -275,7 +295,7 @@ def build_grok_command(
         "--cwd",
         str(cwd),
         "--permission-mode",
-        "acceptEdits",
+        permission_mode,
         "--output-format",
         "json",
     ]
@@ -286,7 +306,24 @@ def build_grok_command(
     return cmd
 
 
-def _record_external_ledger(
+def _external_pacer(factory_root: Path) -> dict[str, Any]:
+    from grok_factory import factory as factory_mod
+    return factory_mod.pacer_status(factory_root)
+
+
+def _pacer_message(pacer: dict[str, Any]) -> str:
+    if not pacer.get("configured"):
+        return pacer.get("detail") or "no pacer configured; proceeding"
+    if not pacer.get("read"):
+        return pacer.get("detail") or "meter unread"
+    go = "GO" if pacer.get("go") else "NO-GO"
+    suffix = ""
+    if pacer.get("pct_used") is not None:
+        suffix = "  meter " + str(pacer["pct_used"]) + "%"
+    return go + suffix
+
+
+def _record_refused_external(
     ledger_path: Path,
     *,
     spec_name: str,
@@ -295,44 +332,30 @@ def _record_external_ledger(
     lane: str,
     size: str,
     route: dict[str, Any],
-    holdout_passed: bool,
     notes: str,
     started_at: str,
     ended_at: str,
-    builder_sec: float,
-    usage_before: float | None,
-    usage_after: float | None,
-    tests_before: str,
-    tests_after: str,
 ) -> dict[str, Any]:
     try:
-        run_id = ledger.record_run(
+        run_id = ledger.record_refused(
             ledger_path,
+            model_id=route["model"],
             spec_name=spec_name,
             slice_id=slice_id,
             repo=repo,
             lane=lane,
             size=size,
-            model_id=route["model"],
             effort=route.get("effort") or "",
-            holdout_passed=holdout_passed,
-            retries=0,
-            duration_sec=builder_sec,
-            builder_sec=builder_sec,
+            notes=notes,
             started_at_utc=started_at,
             ended_at_utc=ended_at,
             recorded_at_utc=ended_at,
-            usage_before_pct=usage_before,
-            usage_after_pct=usage_after,
-            tests_before=tests_before,
-            tests_after=tests_after,
             estimated_cost_usd=float(route.get("cost_per_slice_usd_est", 0.0)),
-            notes=notes,
         )
-        return {"recorded": True, "id": run_id, "db": str(ledger_path)}
+        return {"recorded": True, "id": run_id, "db": str(ledger_path), "status": ledger.RUN_STATUS_REFUSED}
     except (OSError, ValueError, sqlite3.Error) as exc:
         err_type = "sqlite3.Error" if isinstance(exc, sqlite3.Error) else type(exc).__name__
-        return {"recorded": False, "error": err_type + ": " + str(exc)}
+        return {"recorded": False, "error": err_type + ": " + str(exc), "db": str(ledger_path)}
 
 
 def run_external_repo(
@@ -350,6 +373,7 @@ def run_external_repo(
     factory_root: Path | None = None,
     db: Path | None = None,
     spec_name: str = "",
+    permission_mode: str = "",
 ) -> tuple[dict[str, Any], int]:
     factory_root = (factory_root or find_root()).resolve()
     repo = repo.expanduser().resolve()
@@ -362,9 +386,17 @@ def run_external_repo(
         return {"error": "brief is empty: " + str(brief)}, EXIT_USAGE
 
     try:
+        permission = resolve_permission_mode(permission_mode)
+    except ValueError as exc:
+        return {"error": str(exc)}, EXIT_USAGE
+
+    try:
         route = resolve_for_external(factory_root, lane, size, allow_frontier, effort_override)
     except (model_registry.RegistryError, ValueError) as exc:
         return {"error": str(exc)}, EXIT_USAGE
+
+    pacer = _external_pacer(factory_root)
+    pacer_msg = _pacer_message(pacer)
 
     if route.get("needs_approval") and not allow_frontier:
         return {
@@ -380,6 +412,7 @@ def run_external_repo(
         effort=route.get("effort") or "",
         cwd=repo,
         supports_effort=bool(route.get("supports_effort")),
+        permission_mode=permission,
     )
 
     out: dict[str, Any] = {
@@ -393,10 +426,23 @@ def run_external_repo(
         "test_cmd": detected,
         "grok_cmd": grok_cmd,
         "ledger_db": str(ledger_path),
+        "permission_mode": permission,
+        "pacer": pacer,
+        "pacer_message": pacer_msg,
     }
 
     if dry_run:
         return out, EXIT_OK
+
+    if pacer.get("configured") and pacer.get("read") and not pacer.get("go"):
+        out["error"] = "stopped: pacer NO-GO"
+        out["status"] = "stopped: pacer NO-GO"
+        return out, EXIT_FAILED
+
+    pacer_warning = ""
+    if pacer.get("configured") and not pacer.get("read"):
+        pacer_warning = pacer.get("detail") or "meter unread; proceeding with one slice"
+        out["pacer_warning"] = pacer_warning
 
     started_wall = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     name = spec_name or repo.name
@@ -405,7 +451,7 @@ def run_external_repo(
     if err:
         ended_wall = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         out["error"] = err
-        out["ledger"] = _record_external_ledger(
+        out["ledger"] = _record_refused_external(
             ledger_path,
             spec_name=name,
             slice_id=slice_name,
@@ -413,16 +459,11 @@ def run_external_repo(
             lane=lane,
             size=size,
             route=route,
-            holdout_passed=False,
             notes=err,
             started_at=started_wall,
             ended_at=ended_wall,
-            builder_sec=0.0,
-            usage_before=None,
-            usage_after=None,
-            tests_before="",
-            tests_after="",
         )
+        out["status"] = "refused"
         return out, code
 
     usage_before = read_grok_usage()
@@ -430,9 +471,54 @@ def run_external_repo(
     if detected:
         _ran, _exit, tests_before = run_test_command(detected, repo)
 
+    session = ledger.RunSession(ledger_path)
+    ledger_start: dict[str, Any] = {
+        "spec_name": name,
+        "slice_id": slice_name,
+        "repo": str(repo),
+        "lane": lane,
+        "size": size,
+        "model_id": route["model"],
+        "effort": route.get("effort") or "",
+        "usage_before_pct": usage_before,
+        "tests_before": tests_before,
+        "estimated_cost_usd": float(route.get("cost_per_slice_usd_est", 0.0)),
+        "notes": "external repo run on branch " + branch,
+        "started_at_utc": started_wall,
+        "recorded_at_utc": started_wall,
+    }
+    run_id = session.start(**ledger_start)
+    ledger_out: dict[str, Any] = {"db": str(ledger_path)}
+    if run_id is not None:
+        ledger_out["id"] = run_id
+        ledger_out["recorded"] = True
+    if session.start_error:
+        ledger_out["start_error"] = session.start_error
+        ledger_out.setdefault("recorded", False)
+        ledger_out["error"] = session.start_error
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    aborted: list[str] = []
+
+    def _on_sigterm(signum: int, frame: Any) -> None:
+        aborted.append("SIGTERM")
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    build: dict[str, Any] = {"exit": 0, "stdout": "", "stderr": ""}
+    builder_sec = 0.0
+    interrupted = False
     t0 = time.monotonic()
-    build = _run(grok_cmd, cwd=repo, timeout=7200)
-    builder_sec = round(time.monotonic() - t0, 3)
+    try:
+        build = _run(grok_cmd, cwd=repo, timeout=7200)
+        builder_sec = round(time.monotonic() - t0, 3)
+    except KeyboardInterrupt:
+        interrupted = True
+        aborted.append("KeyboardInterrupt")
+        build = {"exit": 130, "stdout": "", "stderr": "KeyboardInterrupt"}
+        builder_sec = round(time.monotonic() - t0, 3)
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+
     ended_wall = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     usage_after = read_grok_usage()
 
@@ -444,13 +530,16 @@ def run_external_repo(
         if tests_ran_after:
             tests_ok = exit_after == 0
 
-    fail_reasons: list[str] = []
+    fail_reasons: list[str] = list(aborted)
+    if grok_headless_permission_denied(build.get("stdout", ""), build.get("stderr", "")):
+        fail_reasons.append("grok headless permission denied")
     if build["exit"] != 0:
         fail_reasons.append("grok build exit " + str(build["exit"]))
     if tests_ran_after and not tests_ok:
         fail_reasons.append("tests after build failed")
 
     out["stages"] = [
+        {"stage": "pacer", "result": pacer, "message": pacer_msg},
         {"stage": "branch", "branch": branch},
         {"stage": "tests_before", "summary": tests_before},
         {"stage": "build", "exit": build["exit"], "output": _tail(build["stdout"] + build["stderr"], 5)},
@@ -460,29 +549,30 @@ def run_external_repo(
     out["usage_after_pct"] = usage_after
 
     holdout_passed = not fail_reasons
-    notes = "external repo run on branch " + branch
+    notes = ledger_start["notes"]
     if fail_reasons:
         notes = notes + "; " + "; ".join(fail_reasons)
 
-    out["ledger"] = _record_external_ledger(
-        ledger_path,
-        spec_name=name,
-        slice_id=slice_name,
-        repo=str(repo),
-        lane=lane,
-        size=size,
-        route=route,
+    final_status = ledger.RUN_STATUS_COMPLETED if holdout_passed else ledger.RUN_STATUS_FAILED
+    if aborted:
+        final_status = ledger.RUN_STATUS_FAILED
+
+    finish_result = session.finish(
+        status=final_status,
         holdout_passed=holdout_passed,
         notes=notes,
-        started_at=started_wall,
-        ended_at=ended_wall,
+        ended_at_utc=ended_wall,
+        recorded_at_utc=ended_wall,
+        duration_sec=builder_sec,
         builder_sec=builder_sec,
-        usage_before=usage_before,
-        usage_after=usage_after,
-        tests_before=tests_before,
+        usage_after_pct=usage_after,
         tests_after=tests_after,
     )
+    ledger_out.update(finish_result)
+    out["ledger"] = ledger_out
 
     ok = holdout_passed
     out["status"] = "completed" if ok else "failed"
+    if interrupted:
+        raise KeyboardInterrupt
     return out, EXIT_OK if ok else EXIT_FAILED
