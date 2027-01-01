@@ -64,6 +64,20 @@ DEFAULT_BUDGET_PCT = 5.0
 RunSubprocess = Callable[..., subprocess.CompletedProcess[str]]
 
 
+def parse_grok_models_line(line: str) -> str | None:
+    """Extract a model id from a `grok models` bullet line (- or * prefix)."""
+    stripped = line.strip()
+    if not stripped or stripped[0] not in "-*":
+        return None
+    rest = stripped[1:].lstrip()
+    if not rest:
+        return None
+    if rest.startswith("("):
+        return None
+    model_id = rest.split(" (", 1)[0].strip()
+    return model_id or None
+
+
 def list_grok_models(grok_bin: str = "grok") -> list[str] | None:
     try:
         proc = subprocess.run([grok_bin, "models"], capture_output=True, text=True, timeout=120)
@@ -73,9 +87,9 @@ def list_grok_models(grok_bin: str = "grok") -> list[str] | None:
         return None
     models: list[str] = []
     for line in (proc.stdout or "").splitlines():
-        token = line.strip().split()[0] if line.strip() else ""
-        if token and not token.startswith("#"):
-            models.append(token)
+        model_id = parse_grok_models_line(line)
+        if model_id:
+            models.append(model_id)
     return models
 
 
@@ -98,9 +112,29 @@ def load_marker(results_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def partial_path(results_dir: Path) -> Path:
+    return results_dir / "acceptance_partial.json"
+
+
+def load_partial(results_dir: Path) -> dict[str, Any] | None:
+    path = partial_path(results_dir)
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_partial(results_dir: Path, payload: dict[str, Any]) -> None:
+    results_dir.mkdir(parents=True, exist_ok=True)
+    partial_path(results_dir).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 def write_marker(results_dir: Path, payload: dict[str, Any]) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
     marker_path(results_dir).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    partial_path(results_dir).unlink(missing_ok=True)
 
 
 class AcceptanceLock:
@@ -193,7 +227,7 @@ def served_model_probe(grok_bin: str, model: str, cwd: Path, sessions_root: Path
         if found:
             sid = found
     if not VERIFY_SERVED_SCRIPT.is_file():
-        return True, "verify_served_model.py missing; skipped"
+        return False, "verify_served_model.py missing"
     verify = subprocess.run(
         [sys.executable, str(VERIFY_SERVED_SCRIPT), "--session", sid, "--requested", model],
         capture_output=True,
@@ -460,6 +494,7 @@ def execute_acceptance(
                 "scope_creep_count": creep,
                 "usage_delta": 0.08,
                 "builder_sec": 120.0,
+                "review_rounds": None,
             })
         rec = _lane_rec()
         draft = _draft_lane_registry(rec)
@@ -481,6 +516,14 @@ def execute_acceptance(
     ok, detail = served_model_probe(grok_bin, GROK5_MODEL, factory_root, sessions_root)
     if not ok:
         log("served-model check failed: " + detail)
+        write_partial(
+            results_dir,
+            {
+                "sweep_finished": False,
+                "stop_reason": "served-model check failed: " + detail,
+                "outcomes": [],
+            },
+        )
         return EXIT_FAILED
     log("served-model ok: session " + detail)
 
@@ -548,7 +591,7 @@ def execute_acceptance(
         session_id = parse_session_id_from_run_log(run_json)
         if not session_id:
             session_id = find_newest_session(sessions_root, cwd=wt, model=run.model)
-        served_ok = True
+        served_ok = False
         if session_id and VERIFY_SERVED_SCRIPT.is_file():
             v = subprocess.run(
                 [sys.executable, str(VERIFY_SERVED_SCRIPT), "--session", session_id, "--requested", run.model],
@@ -571,7 +614,7 @@ def execute_acceptance(
             scope_creep_files=creep,
             builder_sec=ledger_builder_sec,
             usage_delta=usage_delta,
-            review_rounds=0,
+            review_rounds=None,
             tokens=tokens,
             build_ok=build_ok,
         )
@@ -588,7 +631,7 @@ def execute_acceptance(
             "scope_creep_count": len(creep),
             "usage_delta": outcome.usage_delta,
             "builder_sec": outcome.builder_sec,
-            "review_rounds": 0,
+            "review_rounds": None,
             "served_verified": served_ok,
             "permission_mode": ACCEPTANCE_PERMISSION_MODE,
         })
@@ -611,13 +654,15 @@ def execute_acceptance(
         }
         write_marker(results_dir, payload)
         return EXIT_OK
-    partial = {
-        "sweep_finished": False,
-        "stop_reason": stop_reason,
-        "outcomes": [o.__dict__ for o in outcomes],
-        "recommendations": rec,
-    }
-    (results_dir / "acceptance_partial.json").write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
+    write_partial(
+        results_dir,
+        {
+            "sweep_finished": False,
+            "stop_reason": stop_reason,
+            "outcomes": [o.__dict__ for o in outcomes],
+            "recommendations": rec,
+        },
+    )
     return stop_code if stop_code != EXIT_OK else EXIT_FAILED
 
 
@@ -680,10 +725,17 @@ def _write_reports(
         "draft_registry": draft or {},
     }
     (results_dir / "comparison.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    lines = ["| task | lane | model | effort | pass | usage Δ | scope creep |", "| --- | --- | --- | --- | --- | --- | --- |"]
+    lines = [
+        "| task | lane | model | effort | pass | review rounds | builder sec | usage Δ | scope creep |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
     for row in comparison:
+        rr = row.get("review_rounds")
+        review_cell = "unknown" if rr is None else rr
         lines.append(
-            "| {task} | {lane} | {model} | {effort} | {pass} | {usage_delta} | {scope_creep_count} |".format(
+            "| {task} | {lane} | {model} | {effort} | {pass} | {review_rounds} | {builder_sec} | {usage_delta} | {scope_creep_count} |".format(
+                review_rounds=review_cell,
+                builder_sec=row.get("builder_sec", ""),
                 usage_delta=row.get("usage_delta", ""),
                 scope_creep_count=row.get("scope_creep_count", ""),
                 **{k: row.get(k, "") for k in ("task", "lane", "model", "effort", "pass")},
@@ -744,6 +796,12 @@ def main(argv: list[str] | None = None) -> int:
         if load_marker(results_dir):
             if not args.quiet:
                 print("acceptance already completed")
+            return EXIT_OK
+        partial = load_partial(results_dir)
+        if partial:
+            reason = partial.get("stop_reason") or "acceptance stopped early"
+            if not args.quiet:
+                print(f"acceptance incomplete: {reason} (use --force to rerun)")
             return EXIT_OK
 
     if not args.dry_run:

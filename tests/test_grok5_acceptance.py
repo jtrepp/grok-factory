@@ -51,7 +51,26 @@ def _cli(*args: str, env: dict[str, str] | None = None, cwd: Path = ROOT):
     return subprocess.run([PY, str(SCRIPT), *args], cwd=str(cwd), env=full, capture_output=True, text=True, timeout=120)
 
 
+def _format_grok_models_cli(model_ids: list[str]) -> str:
+    """Mirror real `grok models` layout (bullets, default annotation)."""
+    lines = [
+        "You are logged in with cursor.com.",
+        "",
+        "Default model: grok-4.7",
+        "",
+        "Available models:",
+        "  - default",
+    ]
+    for mid in model_ids:
+        if mid == "grok-4.7":
+            lines.append("  * grok-4.7 (default)")
+        else:
+            lines.append(f"  - {mid}")
+    return "\n".join(lines)
+
+
 def _fake_grok_bin(tmp_path: Path, models: list[str], echo_decide: str = "GO") -> Path:
+    models_blob = json.dumps(_format_grok_models_cli(models))
     grok = tmp_path / "grok"
     grok.write_text(
         textwrap.dedent(
@@ -60,7 +79,7 @@ def _fake_grok_bin(tmp_path: Path, models: list[str], echo_decide: str = "GO") -
             import json, sys
             cmd = sys.argv[1] if len(sys.argv) > 1 else ""
             if cmd == "models":
-                print("\\n".join({models!r}))
+                print({models_blob})
                 sys.exit(0)
             if cmd == "usage":
                 print(json.dumps({{"usedPercent": 10.0}}))
@@ -95,14 +114,28 @@ def _init_repo(tmp_path: Path) -> Path:
     return repo
 
 
+def test_list_grok_models_parses_real_cli_format(tmp_path):
+    grok = _fake_grok_bin(tmp_path, ["grok-4.7", "grok-4.6", "composer-2.5", "grok-5-beta"])
+    ids = harness.list_grok_models(str(grok))
+    assert ids == ["default", "grok-4.7", "grok-4.6", "composer-2.5", "grok-5-beta"]
+    assert harness.grok5_available(str(grok)) is True
+
+    assert harness.parse_grok_models_line("  - grok-5") == "grok-5"
+    assert harness.parse_grok_models_line("  - grok-5-beta-something") == "grok-5-beta-something"
+    sub = tmp_path / "almost"
+    sub.mkdir()
+    grok_no5 = _fake_grok_bin(sub, ["grok-4.7", "grok-5", "grok-5-beta-extra"])
+    assert harness.grok5_available(str(grok_no5)) is False
+
+
 def test_grok5_unavailable_exit_3(tmp_path):
-    grok = _fake_grok_bin(tmp_path, ["grok-4.7"])
+    grok = _fake_grok_bin(tmp_path, ["grok-4.7", "grok-4.6", "composer-2.5"])
     proc = _cli("--grok-bin", str(grok), "--root", str(ROOT))
     assert proc.returncode == harness.EXIT_MODEL_UNAVAILABLE
 
 
 def test_if_available_zero_when_absent(tmp_path):
-    grok = _fake_grok_bin(tmp_path, ["grok-4.7"])
+    grok = _fake_grok_bin(tmp_path, ["grok-4.7", "grok-4.6", "composer-2.5"])
     proc = _cli("--if-available", "--grok-bin", str(grok), "--root", str(ROOT))
     assert proc.returncode == 0
     assert "grok-5-beta not available" in proc.stdout
@@ -283,8 +316,77 @@ def test_runner_uses_stub_test_cmd_not_scoring():
     assert ACCEPTANCE_PERMISSION_MODE in line
 
 
+def test_if_available_skips_after_partial_without_force(tmp_path):
+    grok = _fake_grok_bin(tmp_path, ["grok-5-beta", "grok-4.6", "composer-2.5"])
+    results = tmp_path / "results"
+    results.mkdir()
+    harness.write_partial(
+        results,
+        {"stop_reason": "budget stop: meter moved 5.01 pts (cap 5.0)", "sweep_finished": False},
+    )
+    proc = _cli(
+        "--if-available",
+        "--grok-bin",
+        str(grok),
+        "--root",
+        str(ROOT),
+        "--results-dir",
+        str(results),
+    )
+    assert proc.returncode == 0
+    assert "acceptance incomplete" in proc.stdout
+    assert "--force" in proc.stdout
+
+    proc_force = _cli(
+        "--if-available",
+        "--force",
+        "--dry-run",
+        "--grok-bin",
+        str(grok),
+        "--root",
+        str(ROOT),
+        "--results-dir",
+        str(results),
+    )
+    assert proc_force.returncode == 0
+
+
+def test_served_model_probe_fails_without_verify_script(tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "VERIFY_SERVED_SCRIPT", tmp_path / "missing_verify.py")
+    grok = tmp_path / "grok"
+    grok.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import sys
+            sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    grok.chmod(grok.stat().st_mode | stat.S_IEXEC)
+    ok, detail = harness.served_model_probe(str(grok), "grok-5-beta", tmp_path, tmp_path / "sessions")
+    assert ok is False
+    assert "missing" in detail.lower()
+
+
+def test_comparison_md_includes_review_rounds_and_builder_sec(tmp_path):
+    results = tmp_path / "results"
+    harness.execute_acceptance(
+        factory_root=ROOT,
+        results_dir=results,
+        worktrees_dir=tmp_path / "wt",
+        dry_run=True,
+        simulate={("gd1700", "grok-5-beta", "high"): True},
+    )
+    md = (results / "comparison.md").read_text(encoding="utf-8")
+    assert "review rounds" in md
+    assert "builder sec" in md
+    assert "unknown" in md
+
+
 def test_lock_and_idempotent_if_available(tmp_path, monkeypatch):
-    grok = _fake_grok_bin(tmp_path, ["grok-5-beta"])
+    grok = _fake_grok_bin(tmp_path, ["grok-5-beta", "grok-4.6", "composer-2.5"])
     results = tmp_path / "results"
     results.mkdir()
     (results / "acceptance_complete.json").write_text('{"done": true}', encoding="utf-8")

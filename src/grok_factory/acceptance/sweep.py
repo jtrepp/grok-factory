@@ -82,7 +82,7 @@ class RunOutcome:
     scope_creep_files: list[str] = field(default_factory=list)
     builder_sec: float | None = None
     usage_delta: float | None = None
-    review_rounds: int | str = 0
+    review_rounds: int | str | None = None
     tokens: dict[str, Any] = field(default_factory=dict)
     build_ok: bool = True
 
