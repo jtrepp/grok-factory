@@ -65,7 +65,10 @@ RunSubprocess = Callable[..., subprocess.CompletedProcess[str]]
 
 
 def list_grok_models(grok_bin: str = "grok") -> list[str] | None:
-    proc = subprocess.run([grok_bin, "models"], capture_output=True, text=True, timeout=120)
+    try:
+        proc = subprocess.run([grok_bin, "models"], capture_output=True, text=True, timeout=120)
+    except (FileNotFoundError, OSError):
+        return None
     if proc.returncode != 0:
         return None
     models: list[str] = []
@@ -149,8 +152,11 @@ def run_pacer_decide(python: str = sys.executable) -> tuple[bool, str]:
     return unified, out.strip()[:400]
 
 
-def read_meter_pct() -> float | None:
-    proc = subprocess.run(["grok", "usage", "--json"], capture_output=True, text=True, timeout=60)
+def read_meter_pct(grok_bin: str = "grok") -> float | None:
+    try:
+        proc = subprocess.run([grok_bin, "usage", "--json"], capture_output=True, text=True, timeout=60)
+    except (FileNotFoundError, OSError):
+        return None
     if proc.returncode != 0:
         return None
     try:
@@ -390,7 +396,6 @@ def execute_acceptance(
     lane_tasks = {lane: [t.id for t in tasks if t.lane == lane] for lane in lanes}
     planner = StagedSweepPlanner(task_ids, models)
     outcomes: list[RunOutcome] = []
-    meter_start = read_meter_pct()
     registry_dir = results_dir / "scratch-registries"
     comparison: list[dict[str, Any]] = []
 
@@ -466,6 +471,7 @@ def execute_acceptance(
         log("dry-run requires --simulate or the built-in fixture tests/fixtures/grok5_sweep_simulate.json")
         return EXIT_USAGE
 
+    meter_start = read_meter_pct(grok_bin)
     go, pacer_detail = run_pacer_decide()
     if not go:
         log("pacer NO-GO: " + pacer_detail)
@@ -492,7 +498,7 @@ def execute_acceptance(
             log(stop_reason)
             break
         if meter_start is not None:
-            now = read_meter_pct()
+            now = read_meter_pct(grok_bin)
             if now is not None and now - start_budget >= budget_pct:
                 stop_reason = f"budget stop: meter moved {now - start_budget:.2f} pts (cap {budget_pct})"
                 stop_code = EXIT_BUDGET
@@ -503,7 +509,7 @@ def execute_acceptance(
         if not task:
             planner.mark_complete(run, False)
             continue
-        before = read_meter_pct()
+        before = read_meter_pct(grok_bin)
         reg = registry_dir / f"{run.task_id}-{run.model}-{run.effort or 'x'}.json"
         build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
         branch = (
@@ -528,7 +534,7 @@ def execute_acceptance(
         checkout_paths_from_merge(wt, task.repo, task.merge_commit, overlay)
         score_ok, score_out = run_score_commands(task.score_commands, wt)
         creep = scope_creep_files(task, wt)
-        after = read_meter_pct()
+        after = read_meter_pct(grok_bin)
         if before is not None and after is not None and after - before > PER_RUN_METER_CAP:
             stop_reason = f"per-run meter cap exceeded: {after - before:.2f} > {PER_RUN_METER_CAP}"
             stop_code = EXIT_BUDGET
@@ -724,7 +730,10 @@ def main(argv: list[str] | None = None) -> int:
     results_dir = (args.results_dir or (factory_root / DEFAULT_RESULTS)).resolve()
     lock = AcceptanceLock(results_dir / ".acceptance.lock")
 
-    if not args.dry_run and not grok5_available(args.grok_bin):
+    if args.dry_run:
+        if not args.quiet:
+            print("dry-run: grok model availability check skipped", file=sys.stderr)
+    elif not grok5_available(args.grok_bin):
         if args.if_available:
             print("grok-5-beta not available")
             return EXIT_OK

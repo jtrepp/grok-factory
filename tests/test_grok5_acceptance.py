@@ -16,6 +16,7 @@ from grok_factory import registry
 from grok_factory.acceptance import harness
 from grok_factory.acceptance.registry_scratch import build_scratch_registry
 from grok_factory.acceptance.scoring import (
+    acceptance_task_scoring_prereqs,
     checkout_paths_from_merge,
     find_newest_session,
     is_test_overlay_path,
@@ -358,6 +359,8 @@ def test_budget_stop_constant():
 
 def test_gd1678_overlay_excludes_production_script():
     task = next(t for t in ACCEPTANCE_TASKS if t.id == "gd1678")
+    if reason := acceptance_task_scoring_prereqs(task):
+        pytest.skip(reason)
     overlay = overlay_paths_for_scoring(task)
     assert "scripts/mini_runbook_check.py" not in overlay
     assert not is_test_overlay_path("scripts/mini_runbook_check.py")
@@ -367,8 +370,8 @@ def test_gd1678_overlay_excludes_production_script():
 @pytest.mark.parametrize("task_id", [t.id for t in ACCEPTANCE_TASKS])
 def test_overlay_paths_are_tests_only(task_id):
     task = next(t for t in ACCEPTANCE_TASKS if t.id == task_id)
-    if not task.repo.is_dir():
-        pytest.skip("task repo not present")
+    if reason := acceptance_task_scoring_prereqs(task):
+        pytest.skip(reason)
     for path in overlay_paths_for_scoring(task):
         assert is_test_overlay_path(path), path
 
@@ -376,8 +379,8 @@ def test_overlay_paths_are_tests_only(task_id):
 @pytest.mark.parametrize("task_id", [t.id for t in ACCEPTANCE_TASKS])
 def test_scoring_verify_merge_passes_base_fails(task_id, tmp_path):
     task = next(t for t in ACCEPTANCE_TASKS if t.id == task_id)
-    if not task.repo.is_dir():
-        pytest.skip("task repo not present")
+    if reason := acceptance_task_scoring_prereqs(task):
+        pytest.skip(reason)
     report = verify_scoring_in_worktree(task, tmp_path / "verify-wt")
     if report.get("error"):
         pytest.skip(report["error"])

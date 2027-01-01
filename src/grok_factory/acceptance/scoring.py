@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,31 @@ from typing import Any
 from grok_factory.acceptance.tasks import AcceptanceTask
 
 
+def acceptance_task_scoring_prereqs(task: AcceptanceTask) -> str | None:
+    """Return a skip reason when the task repo or score tools are unavailable."""
+    if not task.repo.is_dir():
+        return "task repo not present"
+    for cmd in task.score_commands:
+        argv = shlex.split(cmd)
+        if not argv:
+            continue
+        exe = argv[0]
+        if "/" in exe or exe.startswith("."):
+            if not Path(exe).is_file():
+                return f"score interpreter missing: {exe}"
+        elif shutil.which(exe) is None:
+            return f"score tool not on PATH: {exe}"
+    return None
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    if not repo.is_dir():
+        return subprocess.CompletedProcess(
+            args=["git", *args],
+            returncode=1,
+            stdout="",
+            stderr=f"repo not present: {repo}",
+        )
     return subprocess.run(
         ["git", *args],
         cwd=str(repo),
@@ -95,14 +120,17 @@ def run_score_commands(commands: tuple[str, ...], cwd: Path, env: dict[str, str]
         argv = shlex.split(cmd)
         if not _score_targets_exist(argv, cwd):
             return False, combined + f"score target missing for: {cmd}\n"
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=3600,
-            env=clean_env if clean_env else None,
-        )
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=3600,
+                env=clean_env if clean_env else None,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            return False, combined + f"score command failed to start: {exc}\n"
         combined += proc.stdout + proc.stderr
         if proc.returncode != 0:
             return False, combined
