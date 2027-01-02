@@ -412,7 +412,7 @@ def sync_benchmark_holdouts_from_results(db_path: Path) -> int:
     prefix_like = BENCHMARK_SLICE_PREFIX + "%"
     with closing(run_ledger.connect(path)) as conn:
         run_rows = conn.execute(
-            "SELECT id, slice_id, model_id, effort, holdout_passed FROM runs"
+            "SELECT id, slice_id, model_id, effort, holdout_passed, guidance_arm FROM runs"
             " WHERE slice_id LIKE ?",
             (prefix_like,),
         ).fetchall()
@@ -425,10 +425,11 @@ def sync_benchmark_holdouts_from_results(db_path: Path) -> int:
             if parsed is None:
                 continue
             task_id, attempt = parsed
+            run_arm = str(row["guidance_arm"] or "off")
             br = conn.execute(
                 "SELECT passed FROM benchmark_results"
-                " WHERE model_id = ? AND effort = ? AND task_id = ? AND attempt = ?",
-                (row["model_id"], row["effort"] or "", task_id, attempt),
+                " WHERE model_id = ? AND effort = ? AND task_id = ? AND attempt = ? AND guidance_arm = ?",
+                (row["model_id"], row["effort"] or "", task_id, attempt, run_arm),
             ).fetchone()
             if br is None:
                 continue

@@ -307,7 +307,7 @@ def brief_path_for_guidance_arm(
         return src
     scratch_dir.mkdir(parents=True, exist_ok=True)
     dest = scratch_dir / (task.id + ".md")
-    dest.write_text(build_guidance.prepend_benchmark_guidance(src.read_text(encoding="utf-8")), encoding="utf-8")
+    dest.write_bytes(build_guidance.prepend_benchmark_guidance_bytes(src.read_bytes()))
     return dest
 
 
@@ -500,6 +500,7 @@ def execute_acceptance(
     dry_run: bool = False,
     force: bool = False,
     budget_pct: float = DEFAULT_BUDGET_PCT,
+    meter_baseline: float | None = None,
     candidate_replace: str | None = None,
     simulate: dict[tuple[str, str, str], bool] | None = None,
     grok_bin: str = "grok",
@@ -610,6 +611,12 @@ def execute_acceptance(
         return EXIT_USAGE
 
     meter_start = read_meter_pct(grok_bin)
+    if meter_baseline is not None and meter_start is not None and meter_start - meter_baseline >= budget_pct:
+        log(
+            f"budget stop: meter moved {meter_start - meter_baseline:.2f} pts"
+            f" before run (cap {budget_pct})"
+        )
+        return EXIT_BUDGET
     go, pacer_detail = run_pacer_decide()
     if not go:
         log("pacer NO-GO: " + pacer_detail)
@@ -631,7 +638,7 @@ def execute_acceptance(
     log("served-model ok: session " + detail)
 
     db_path = factory_root / ".grok-factory" / "runs.db"
-    start_budget = meter_start or 0.0
+    start_budget = meter_baseline if meter_baseline is not None else (meter_start or 0.0)
 
     stop_reason: str | None = None
     stop_code = EXIT_OK
@@ -1249,6 +1256,22 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _pending_guidance_arms(
+    base_results_dir: Path,
+    arms: list[str],
+    *,
+    force: bool,
+    dry_run: bool,
+) -> list[str]:
+    if dry_run or force:
+        return list(arms)
+    return [
+        arm
+        for arm in arms
+        if not load_marker(build_guidance.results_dir_for_guidance_arm(base_results_dir, arm))
+    ]
+
+
 def _run_with_guidance_arms(
     arms: list[str],
     *,
@@ -1257,13 +1280,21 @@ def _run_with_guidance_arms(
     runner: Callable[..., int],
     **kwargs: Any,
 ) -> int:
-    code = EXIT_OK
+    ran_ok = False
+    skipped_cooldown = False
     for arm in arms:
         arm_dir = build_guidance.results_dir_for_guidance_arm(base_results_dir, arm)
         arm_code = runner(factory_root=factory_root, results_dir=arm_dir, guidance_arm=arm, **kwargs)
-        if arm_code != EXIT_OK:
-            code = arm_code
-    return code
+        if arm_code == EXIT_OK:
+            ran_ok = True
+            continue
+        if arm_code == EXIT_ALREADY_DONE:
+            skipped_cooldown = True
+            continue
+        return arm_code
+    if skipped_cooldown and not ran_ok:
+        return EXIT_ALREADY_DONE
+    return EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1313,6 +1344,13 @@ def main(argv: list[str] | None = None) -> int:
             db_path=args.benchmark_db,
         )
 
+    live_arms = _pending_guidance_arms(
+        base_results_dir,
+        guidance_arms,
+        force=args.force,
+        dry_run=args.dry_run,
+    )
+
     if args.dry_run:
         if not args.quiet:
             print("dry-run: grok model availability check skipped", file=sys.stderr)
@@ -1349,9 +1387,8 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
 
     if not args.dry_run:
-        if len(guidance_arms) == 1:
-            arm_dir = build_guidance.results_dir_for_guidance_arm(base_results_dir, guidance_arms[0])
-            if not args.force and load_marker(arm_dir):
+        if not args.force:
+            if not live_arms:
                 print("acceptance already completed (use --force)", file=sys.stderr)
                 return EXIT_ALREADY_DONE
         if not lock.acquire():
@@ -1367,26 +1404,45 @@ def main(argv: list[str] | None = None) -> int:
             if len(parts) == 3:
                 simulate_map[(parts[0], parts[1], parts[2])] = bool(val)
 
+    meter_baseline: float | None = None
+    if not args.dry_run and len(live_arms) > 1:
+        meter_baseline = read_meter_pct(args.grok_bin)
+
     try:
-        def _accept(**kw: Any) -> int:
+        def _accept(
+            *,
+            factory_root: Path,
+            results_dir: Path,
+            guidance_arm: str,
+            **_: Any,
+        ) -> int:
+            _ = factory_root
             return execute_acceptance(
                 factory_root=factory_root,
+                results_dir=results_dir,
                 worktrees_dir=args.worktrees_dir,
                 dry_run=args.dry_run,
                 force=args.force,
                 budget_pct=args.budget_pct,
+                meter_baseline=meter_baseline,
                 candidate_replace=args.candidate or None,
                 simulate=simulate_map,
                 grok_bin=args.grok_bin,
                 quiet=args.quiet and args.if_available,
-                **kw,
+                guidance_arm=guidance_arm,
             )
 
-        if len(guidance_arms) == 1:
-            code = _accept(results_dir=results_dir, guidance_arm=guidance_arms[0])
+        arms_to_run = guidance_arms if args.dry_run else live_arms
+        if len(arms_to_run) == 1:
+            arm_dir = build_guidance.results_dir_for_guidance_arm(base_results_dir, arms_to_run[0])
+            code = _accept(
+                factory_root=factory_root,
+                results_dir=arm_dir,
+                guidance_arm=arms_to_run[0],
+            )
         else:
             code = _run_with_guidance_arms(
-                guidance_arms,
+                arms_to_run,
                 factory_root=factory_root,
                 base_results_dir=base_results_dir,
                 runner=_accept,

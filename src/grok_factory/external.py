@@ -522,6 +522,8 @@ def run_external_repo(
     from grok_factory import build_guidance
 
     raw_brief = brief.read_text(encoding="utf-8")
+    if not raw_brief.strip():
+        return {"error": "brief is empty: " + str(brief)}, EXIT_USAGE
     try:
         guidance_arm = build_guidance.resolve_guidance_arm()
     except ValueError as exc:
