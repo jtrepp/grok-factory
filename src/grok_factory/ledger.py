@@ -715,41 +715,61 @@ def benchmark_samples_by_task_type(path: Path) -> dict[str, int]:
     return out
 
 
-def model_stats(path: Path, policy: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def model_stats(
+    path: Path,
+    policy: dict[str, Any] | None = None,
+    *,
+    exclude_slice_prefixes: tuple[str, ...] | list[str] = (),
+) -> list[dict[str, Any]]:
     """Leaderboard rows per (model_id, lane), best holdout pass rate first.
 
     cost_per_passing_slice_usd is total estimated cost divided by passing runs,
     so failed attempts count against the model. None when nothing passed.
     A missing database returns an empty list and is not created.
+    Rows whose slice_id starts with any prefix in exclude_slice_prefixes are omitted
+    (same definition as workflow benchmark replay exclusion in the registry).
     """
     path = Path(path)
     if str(path) != ":memory:" and not path.is_file():
         return []
+    prefixes = tuple(exclude_slice_prefixes)
     with closing(connect(path)) as conn:
         rows = conn.execute(
-            "SELECT model_id, lane, COUNT(*) AS runs, SUM(holdout_passed) AS passed,"
-            " AVG(retries) AS avg_retries, AVG(duration_sec) AS avg_duration_sec,"
-            " SUM(estimated_cost_usd) AS total_cost_usd, SUM(scenarios_passed) AS scenarios_passed,"
-            " SUM(scenarios_total) AS scenarios_total"
-            " FROM runs WHERE status IS NULL OR status != ? GROUP BY model_id, lane",
+            "SELECT model_id, lane, slice_id, holdout_passed, retries, duration_sec,"
+            " estimated_cost_usd, scenarios_passed, scenarios_total"
+            " FROM runs WHERE status IS NULL OR status != ?",
             (RUN_STATUS_RUNNING,),
         ).fetchall()
-    out = []
+    grouped: dict[tuple[str, str], list[Any]] = {}
     for r in rows:
-        runs = int(r["runs"])
-        passed = int(r["passed"] or 0)
+        slice_id = str(r["slice_id"] or "")
+        if prefixes and any(slice_id.startswith(p) for p in prefixes):
+            continue
+        key = (str(r["model_id"]), str(r["lane"]))
+        grouped.setdefault(key, []).append(r)
+    out = []
+    for (model_id, lane), group in grouped.items():
+        runs = len(group)
+        passed = sum(int(r["holdout_passed"] or 0) for r in group)
+        retries = [r["retries"] for r in group if r["retries"] is not None]
+        durations = [r["duration_sec"] for r in group if r["duration_sec"] is not None]
+        total_cost = sum(float(r["estimated_cost_usd"] or 0.0) for r in group)
+        scenarios_passed = sum(int(r["scenarios_passed"] or 0) for r in group)
+        scenarios_total = sum(int(r["scenarios_total"] or 0) for r in group)
+        avg_retries = (sum(retries) / len(retries)) if retries else None
+        avg_duration_sec = (sum(durations) / len(durations)) if durations else None
         item: dict[str, Any] = {
-            "model_id": r["model_id"],
-            "lane": r["lane"],
+            "model_id": model_id,
+            "lane": lane,
             "runs": runs,
             "passed": passed,
             "holdout_pass_rate": (passed / runs) if runs else None,
-            "avg_retries": r["avg_retries"],
-            "avg_duration_sec": r["avg_duration_sec"],
-            "total_cost_usd": float(r["total_cost_usd"] or 0.0),
-            "cost_per_passing_slice_usd": (float(r["total_cost_usd"] or 0.0) / passed) if passed else None,
-            "scenarios_passed": int(r["scenarios_passed"] or 0),
-            "scenarios_total": int(r["scenarios_total"] or 0),
+            "avg_retries": avg_retries,
+            "avg_duration_sec": avg_duration_sec,
+            "total_cost_usd": total_cost,
+            "cost_per_passing_slice_usd": (total_cost / passed) if passed else None,
+            "scenarios_passed": scenarios_passed,
+            "scenarios_total": scenarios_total,
         }
         item["promotion_eligible"], item["promotion_blockers"] = promotion_check(item, policy)
         out.append(item)

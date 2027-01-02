@@ -6,7 +6,7 @@
     "frontier_review": "gpt-6.3-astra"
   },
   "effort": {
-    "S": "low",
+    "S": "medium",
     "M": "medium",
     "L": "high"
   },

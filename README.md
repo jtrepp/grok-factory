@@ -217,15 +217,39 @@ gpt-6.3-astra    frontier  spec, build, review, ui          low/medium/high/xhig
 claude-opus-5.6  frontier  spec, build, review              low/medium/high/xhigh  yes       $0.30      4
 local-fast       local     build, triage                    low/medium             no        $0.00      2
 
-lane                primary        fallback      effort S/M/L      approval
-------------------  -------------  ------------  ----------------  --------
-spec                grok-4.7       composer-2.5  low/medium/high   no
-build               composer-2.5   grok-4.7      low/medium/high   no
-ui                  gpt-6.3-astra  grok-4.7      medium/high/high  yes
-high_stakes_review  gpt-6.3-astra  grok-4.7      high/high/high    yes
-triage              grok-4.7       composer-2.5  low/low/medium    no
-local_background    local-fast     grok-4.7      low/low/medium    no
+lane                primary        fallback      effort S/M/L        approval
+------------------  -------------  ------------  ------------------  --------
+spec                grok-4.7       composer-2.5  medium/medium/high  no
+build               composer-2.5   grok-4.7      medium/medium/high  no
+ui                  gpt-6.3-astra  grok-4.7      medium/medium/high  yes
+high_stakes_review  gpt-6.3-astra  grok-4.7      high/high/high      yes
+triage              grok-4.7       composer-2.5  medium/medium/high  no
+local_background    local-fast     grok-4.7      medium/medium/medium  no
 ```
+
+### Reasoning effort by slice size
+
+Registry defaults follow a measured cost trade-off on the seven-task workflow
+benchmark (factory ledger `benchmark_results`, one retry on failures):
+
+| Setting | First attempt | Either attempt | Meter Δ (pts) | Pts / pass | Builder min |
+| ------- | ------------- | -------------- | ------------- | ---------- | ----------- |
+| grok-4.7 high | 4/7 | 4/7 | 1.749 | 0.437 | 48.1 |
+| grok-4.7 medium | 4/7 | 5/7 | 0.989 | 0.198 | 41.2 |
+
+With only seven tasks, one extra pass is about 14 points of pass rate and fits
+noise; medium used roughly 57% of high's meter points at no worse pass rate.
+Policy:
+
+- **S and M** use **medium**; **L** uses **high**.
+- **High-stakes review** (`high_stakes_review` lane and legacy `router` when
+  `stakes=high`) always uses **high**, including on S and M.
+- **`max` is never a lane default.** Use `max` only when a caller passes
+  `--effort max` on `grok_factory run` (validated against the model's
+  `effort_levels`).
+- `local_background` **L** stays **medium** because `local-fast` supports only
+  `low` and `medium` (registry validation requires both primary and fallback to
+  list each lane default).
 
 `validate` exits 1 and names every problem: an unknown tier, a lane whose
 primary or fallback is not registered, a model that lacks the lane's
@@ -248,7 +272,7 @@ python3 -m grok_factory registry resolve --lane ui --size M
 ```
 
 ```
-model: grok-4.7  tier=included  effort=high  approval=no
+model: grok-4.7  tier=included  effort=medium  approval=no
 fallback: gpt-6.3-astra
 downgraded from: gpt-6.3-astra (frontier, not approved)
 reason: lane ui primary is gpt-6.3-astra; grok-4.7 replaces frontier model gpt-6.3-astra because frontier use was not approved (pass --allow-frontier to use it)
