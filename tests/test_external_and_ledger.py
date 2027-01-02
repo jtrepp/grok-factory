@@ -63,6 +63,67 @@ def test_grok_resolve_has_registry_effort():
     assert spec["supports_effort"] is True
 
 
+@pytest.mark.parametrize("size,expected", [("S", "medium"), ("M", "medium"), ("L", "high")])
+def test_spec_lane_grok_command_effort_by_size(tmp_path, size, expected):
+    route = external.resolve_for_external(ROOT, "spec", size, allow_frontier=False, effort_override="")
+    cmd = external.build_grok_command(
+        prompt="hello",
+        model=route["model"],
+        effort=route["effort"],
+        cwd=tmp_path,
+        supports_effort=route["supports_effort"],
+    )
+    assert route["model"] == "grok-4.7"
+    assert cmd[cmd.index("--effort") + 1] == expected
+
+
+@pytest.mark.parametrize("size", ["S", "M", "L"])
+def test_high_stakes_review_effort_high_all_sizes(tmp_path, size):
+    route = external.resolve_for_external(
+        ROOT, "high_stakes_review", size, allow_frontier=False, effort_override="",
+    )
+    assert route["model"] == "grok-4.7"
+    cmd = external.build_grok_command(
+        prompt="review",
+        model=route["model"],
+        effort=route["effort"],
+        cwd=tmp_path,
+        supports_effort=route["supports_effort"],
+    )
+    assert cmd[cmd.index("--effort") + 1] == "high"
+
+
+def test_effort_override_wins_over_size_default():
+    route = external.resolve_for_external(ROOT, "spec", "L", allow_frontier=False, effort_override="low")
+    assert route["effort"] == "low"
+
+
+def test_no_lane_default_effort_is_max():
+    data = json.loads((ROOT / "config" / "model_registry.json").read_text())
+    for lane_cfg in data["lanes"].values():
+        for effort in lane_cfg["default_effort_by_size"].values():
+            assert effort != "max"
+
+
+def test_workflow_benchmark_slices_excluded_from_model_stats(tmp_path):
+    db = tmp_path / "runs.db"
+    prefixes = ledger.BENCHMARK_SLICE_PREFIXES_DEFAULT
+    ledger.record_run(
+        db, model_id="grok-4.7", lane="build", holdout_passed=True, slice_id="factory-real-slice",
+    )
+    ledger.record_run(
+        db,
+        model_id="grok-4.7",
+        lane="build",
+        holdout_passed=True,
+        slice_id="workflow-benchmark-grok-4.7-build-infra",
+    )
+    stats = ledger.model_stats(db, exclude_slice_prefixes=prefixes)
+    assert len(stats) == 1
+    assert stats[0]["runs"] == 1
+    assert stats[0]["passed"] == 1
+
+
 def test_grok_command_omits_effort_for_composer(tmp_path):
     cmd = external.build_grok_command(
         prompt="hello", model="composer-2.5", effort="", cwd=tmp_path, supports_effort=False,

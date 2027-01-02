@@ -183,7 +183,7 @@
       "fallback": "composer-2.5",
       "capability": "spec",
       "default_effort_by_size": {
-        "S": "low",
+        "S": "medium",
         "M": "medium",
         "L": "high"
       },
@@ -194,7 +194,7 @@
       "fallback": "grok-4.7",
       "capability": "build",
       "default_effort_by_size": {
-        "S": "low",
+        "S": "medium",
         "M": "medium",
         "L": "high"
       },
@@ -206,7 +206,7 @@
       "capability": "ui",
       "default_effort_by_size": {
         "S": "medium",
-        "M": "high",
+        "M": "medium",
         "L": "high"
       },
       "requires_approval": true
@@ -227,9 +227,9 @@
       "fallback": "composer-2.5",
       "capability": "triage",
       "default_effort_by_size": {
-        "S": "low",
-        "M": "low",
-        "L": "medium"
+        "S": "medium",
+        "M": "medium",
+        "L": "high"
       },
       "requires_approval": false
     },
@@ -238,8 +238,8 @@
       "fallback": "grok-4.7",
       "capability": "build",
       "default_effort_by_size": {
-        "S": "low",
-        "M": "low",
+        "S": "medium",
+        "M": "medium",
         "L": "medium"
       },
       "requires_approval": false

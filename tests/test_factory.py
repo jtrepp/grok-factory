@@ -309,8 +309,11 @@ def test_router_included_for_build_and_frontier_for_ui_and_high_stakes_review():
     assert review["model"] == cfg["models"]["frontier_review"]
     routine = router.route("review", "S", "normal", False, cfg)
     assert routine["tier"] == "included"
+    assert router.route("build", "S", "normal", False, cfg)["effort"] == "medium"
+    assert router.route("build", "M", "normal", False, cfg)["effort"] == "medium"
     assert router.route("build", "L", "normal", False, cfg)["effort"] == "high"
     assert router.route("build", "S", "high", False, cfg)["effort"] == "high"
+    assert router.route("build", "M", "high", False, cfg)["effort"] == "high"
     with pytest.raises(ValueError):
         router.route("deploy", "M", "normal", False, cfg)
 

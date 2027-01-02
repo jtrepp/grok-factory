@@ -592,13 +592,15 @@ def _cmd_benchmark_summary(args: argparse.Namespace, root: Path) -> int:
 
 def _cmd_stats(args: argparse.Namespace, root: Path) -> int:
     policy = None
+    registry_data: dict[str, Any] = {}
     try:
-        data, _ = load_valid_registry(args.registry, root)
-        policy = data["promotion_policy"]
+        registry_data, _ = load_valid_registry(args.registry, root)
+        policy = registry_data["promotion_policy"]
     except RegistryError as exc:
         print("warning: " + str(exc).splitlines()[0] + "; promotion gate not evaluated", file=sys.stderr)
     db = ledger.db_path(args.db, root)
-    stats = ledger.model_stats(db, policy)
+    _, exclude_prefixes = real_run_policy_slices(registry_data)
+    stats = ledger.model_stats(db, policy, exclude_slice_prefixes=exclude_prefixes)
     if args.json:
         print(json.dumps({"db": str(db), "promotion_policy": policy, "stats": stats}, indent=2))
         return EXIT_OK

@@ -34,7 +34,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "frontier_ui": "gpt-6.3-astra",
         "frontier_review": "gpt-6.3-astra",
     },
-    "effort": {"S": "low", "M": "medium", "L": "high"},
+    "effort": {"S": "medium", "M": "medium", "L": "high"},
     "policy": {
         "ui_uses_frontier": True,
         "high_stakes_review_uses_frontier": True,
