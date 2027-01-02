@@ -22,6 +22,46 @@
       "cost_per_slice_usd_est": 0,
       "notes": "Included flagship. Default for spec drafting and routine review."
     },
+    "grok-4.6": {
+      "tier": "included",
+      "provider": "xai",
+      "capabilities": [
+        "spec",
+        "build",
+        "review",
+        "ui",
+        "triage"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "requires_approval": false,
+      "guardrails": [],
+      "cost_per_slice_usd_est": 0,
+      "notes": "Included Grok 4.6 (weekly pool). Supports --effort like grok-4.7."
+    },
+    "grok-4.5": {
+      "tier": "included",
+      "provider": "xai",
+      "capabilities": [
+        "spec",
+        "build",
+        "review",
+        "ui",
+        "triage"
+      ],
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "requires_approval": false,
+      "guardrails": [],
+      "cost_per_slice_usd_est": 0,
+      "notes": "Included Grok 4.5 (weekly pool). Supports --effort like grok-4.7."
+    },
     "grok-5-beta": {
       "tier": "included",
       "provider": "xai",
@@ -210,5 +250,28 @@
     "min_holdout_pass_rate": 0.9,
     "max_avg_retries": 1,
     "note": "A model is promotion-eligible for a lane only after enough ledger runs meet every threshold. Promotion is a human edit to this file."
+  },
+  "workflow_benchmark": {
+    "included_models": [
+      "grok-4.7",
+      "grok-4.6",
+      "grok-4.5",
+      "composer-2.5"
+    ],
+    "pinned_effort": "high",
+    "paid_cost_cap_usd": 3.0,
+    "rerun_cooldown_days": 30,
+    "retry_within_points_of_leader": 10,
+    "real_run_override_min_samples_per_task_type": 10,
+    "holdout_lane_for_task_type": {
+      "build-infra": "build",
+      "docs": "spec",
+      "ui": "ui"
+    },
+    "real_run_slice_exclude_prefixes": [
+      "grok5-accept-",
+      "workflow-benchmark-"
+    ],
+    "note": "Registry steering: workflow-benchmark scores live in benchmark_results until real factory holdout rows in runs (slice_id not under real_run_slice_exclude_prefixes) reach real_run_override_min_samples_per_task_type per benchmark task_type. Task types are derived from run lane: lanes build-infra/docs/ui count directly; standard lanes build/spec/ui map through holdout_lane_for_task_type. Threshold 10 balances variance vs freshness."
   }
 }

@@ -500,6 +500,96 @@ def _num(value: float | None, digits: int = 2) -> str:
     return "-" if value is None else format(value, "." + str(digits) + "f")
 
 
+def real_run_policy_slices(registry_data: dict[str, Any]) -> tuple[dict[str, str], tuple[str, ...]]:
+    wf = registry_data.get("workflow_benchmark")
+    lane_map: dict[str, str] = {}
+    prefixes: tuple[str, ...] = tuple(ledger.BENCHMARK_SLICE_PREFIXES_DEFAULT)
+    if isinstance(wf, dict):
+        if isinstance(wf.get("holdout_lane_for_task_type"), dict):
+            lane_map = {str(k): str(v) for k, v in wf["holdout_lane_for_task_type"].items()}
+        raw = wf.get("real_run_slice_exclude_prefixes")
+        if isinstance(raw, list) and all(isinstance(x, str) for x in raw):
+            prefixes = tuple(raw)
+    return lane_map, prefixes
+
+
+def real_factory_runs_by_task_type(registry_data: dict[str, Any], db_path: Path) -> dict[str, int]:
+    """Real factory holdout runs in runs.db, grouped by benchmark task_type (see workflow_benchmark note)."""
+    lane_map, prefixes = real_run_policy_slices(registry_data)
+    if not lane_map:
+        return {}
+    return ledger.real_factory_runs_by_task_type(
+        db_path,
+        lane_for_task_type=lane_map,
+        exclude_slice_prefixes=prefixes,
+    )
+
+
+def benchmark_override_status(
+    registry_data: dict[str, Any],
+    samples_by_task_type: dict[str, int],
+) -> dict[str, Any]:
+    """Whether real factory holdout runs override benchmark_results per task_type."""
+    wf = registry_data.get("workflow_benchmark")
+    if not isinstance(wf, dict):
+        return {"threshold": 10, "overrides": {}, "active": False}
+    thresh = wf.get("real_run_override_min_samples_per_task_type", 10)
+    if not isinstance(thresh, int) or thresh < 1:
+        thresh = 10
+    lane_map, _ = real_run_policy_slices(registry_data)
+    task_types = sorted(set(lane_map) | set(samples_by_task_type))
+    overrides = {tt: int(samples_by_task_type.get(tt, 0)) >= thresh for tt in task_types}
+    return {
+        "threshold": thresh,
+        "samples_by_task_type": dict(samples_by_task_type),
+        "overrides": overrides,
+        "active": any(overrides.values()),
+    }
+
+
+def _cmd_benchmark_summary(args: argparse.Namespace, root: Path) -> int:
+    db = ledger.db_path(args.db, root)
+    try:
+        data, _ = load_valid_registry(args.registry, root)
+    except RegistryError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_FAILED
+    bench_samples = ledger.benchmark_samples_by_task_type(db)
+    real_by_type = real_factory_runs_by_task_type(data, db)
+    status = benchmark_override_status(data, real_by_type)
+    bench_rows = ledger.benchmark_summary_by_model(db)
+    payload = {
+        "db": str(db),
+        "benchmark_summaries": bench_rows,
+        "benchmark_passing_samples_by_task_type": bench_samples,
+        "real_factory_runs_by_task_type": real_by_type,
+        "real_run_override": status,
+        "workflow_benchmark": data.get("workflow_benchmark"),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return EXIT_OK
+    from grok_factory.acceptance.benchmark import format_results_table
+
+    if bench_rows:
+        print(format_results_table(bench_rows))
+    else:
+        print("no workflow benchmark rows in " + str(db))
+    print("")
+    print(
+        "real-run override threshold: "
+        + str(status["threshold"])
+        + " factory holdout rows in runs.db per task_type (excludes grok5-accept / workflow-benchmark slices)"
+    )
+    for tt in sorted(set(status.get("samples_by_task_type", {})) | set(bench_samples)):
+        real_n = status["samples_by_task_type"].get(tt, 0)
+        bench_n = bench_samples.get(tt, 0)
+        on = status.get("overrides", {}).get(tt, False)
+        mark = "use real-run stats" if on else "use benchmark_results"
+        print(f"  {tt or '(empty)'}: {mark} (real factory n={real_n}, benchmark pass n={bench_n})")
+    return EXIT_OK
+
+
 def _cmd_stats(args: argparse.Namespace, root: Path) -> int:
     policy = None
     try:
@@ -657,14 +747,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--retries", type=int, default=None)
     p_up.add_argument("--retro-path", default=None)
     p_up.add_argument("--tests-after", default=None)
+
+    p_bench = sub.add_parser(
+        "benchmark-summary",
+        help="workflow benchmark table and real-run override gate",
+    )
+    common(p_bench)
+    p_bench.add_argument("--db", type=Path, default=None, help="ledger path (default: .grok-factory/runs.db)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     root = (args.root or find_root()).resolve()
-    handlers = {"validate": _cmd_validate, "list": _cmd_list, "resolve": _cmd_resolve,
-                "stats": _cmd_stats, "record": _cmd_record, "update": _cmd_update}
+    handlers = {
+        "validate": _cmd_validate,
+        "list": _cmd_list,
+        "resolve": _cmd_resolve,
+        "stats": _cmd_stats,
+        "record": _cmd_record,
+        "update": _cmd_update,
+        "benchmark-summary": _cmd_benchmark_summary,
+    }
     try:
         return handlers[args.command](args, root)
     except RegistryError as exc:

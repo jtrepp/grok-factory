@@ -1,4 +1,4 @@
-"""Known-good replay tasks for Grok 5 acceptance."""
+"""Known-good replay tasks for Grok 5 acceptance and workflow benchmark."""
 
 from __future__ import annotations
 
@@ -17,6 +17,14 @@ class AcceptanceTask:
     brief_name: str
     score_commands: tuple[str, ...]
     """Commands run after overlaying merge scoring tests (fair check against shipped tests)."""
+    task_type: str = ""
+    """Workflow benchmark grouping (build-infra, docs, ui, …). Defaults to lane when empty."""
+    typecheck_cmd: str = ""
+    """Optional project typecheck; skipped when empty."""
+
+    @property
+    def benchmark_type(self) -> str:
+        return self.task_type or self.lane
 
     def brief_path_for(self, factory_root: Path) -> Path:
         return factory_root / "acceptance" / "grok5" / self.brief_name
@@ -31,6 +39,8 @@ def _task(
     brief: str,
     *score_commands: str,
     size: str = "M",
+    task_type: str = "",
+    typecheck_cmd: str = "",
 ) -> AcceptanceTask:
     return AcceptanceTask(
         id=id,
@@ -41,12 +51,15 @@ def _task(
         size=size,
         brief_name=brief,
         score_commands=tuple(score_commands),
+        task_type=task_type or lane,
+        typecheck_cmd=typecheck_cmd,
     )
 
 
 HOME = "/Users/jtrepp/grok_development"
 RF = "/Users/jtrepp/public-staging/rf-calculators"
 VENV_PY = HOME + "/home-lab/.venv/bin/python"
+RUFF_BIN = HOME + "/home-lab/.venv/bin/ruff"
 
 ACCEPTANCE_TASKS: tuple[AcceptanceTask, ...] = (
     _task(
@@ -57,6 +70,7 @@ ACCEPTANCE_TASKS: tuple[AcceptanceTask, ...] = (
         "ui",
         "rf8-cleanup.md",
         "node tests/run-tests.mjs",
+        task_type="ui",
     ),
     _task(
         "gd1700",
@@ -105,12 +119,44 @@ ACCEPTANCE_TASKS: tuple[AcceptanceTask, ...] = (
         "gd1678-weekly-docs.md",
         VENV_PY + " -m pytest -q -p no:cacheprovider scripts/tests/test_surprise_reset_origin_ci.py",
         "python3 scripts/mini_runbook_check.py",
+        task_type="docs",
     ),
 )
 
+_EXTRA_BENCHMARK_TASKS: tuple[AcceptanceTask, ...] = (
+    _task(
+        "gd1694",
+        HOME,
+        "9df00ec3375dd66661bf9d2726be9532e22fe134",
+        "1087771697a58cd6bcb48fb76f4dc1e2c6146699",
+        "build-infra",
+        "gd1694-handoff-bk-branch.md",
+        VENV_PY + " -m pytest -q -p no:cacheprovider "
+        "scripts/tests/test_handoff_conflict_check_buildkite_branch_origin_ci.py",
+    ),
+    _task(
+        "gd1693",
+        HOME,
+        "d57483310b84202d7a4bf6d3cdc7ee380e5fa4f7",
+        "9df00ec3375dd66661bf9d2726be9532e22fe134",
+        "build-infra",
+        "gd1693-ci-changed-files.md",
+        VENV_PY + " -m pytest -q -p no:cacheprovider "
+        "scripts/tests/test_ci_pipeline_changed_files_origin_ci.py",
+    ),
+)
+
+_GD_ACCEPTANCE = tuple(t for t in ACCEPTANCE_TASKS if t.repo == Path(HOME))
+
+BENCHMARK_TASKS: tuple[AcceptanceTask, ...] = _GD_ACCEPTANCE + _EXTRA_BENCHMARK_TASKS
+
 
 def task_by_id(task_id: str) -> AcceptanceTask | None:
-    for t in ACCEPTANCE_TASKS:
+    seen: set[str] = set()
+    for t in ACCEPTANCE_TASKS + BENCHMARK_TASKS:
+        if t.id in seen:
+            continue
+        seen.add(t.id)
         if t.id == task_id:
             return t
     return None
