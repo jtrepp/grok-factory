@@ -124,8 +124,8 @@ def pass_rate_points(passed: int, total: int) -> float:
     return 100.0 * passed / total
 
 
-def last_benchmark_completed_at(db_path: Path, model_id: str) -> str | None:
-    return run_ledger.benchmark_last_completed_at(db_path, model_id)
+def last_benchmark_completed_at(db_path: Path, model_id: str, *, guidance_arm: str = "off") -> str | None:
+    return run_ledger.benchmark_last_completed_at(db_path, model_id, guidance_arm=guidance_arm)
 
 
 def cooldown_days(policy: dict[str, Any]) -> int:
@@ -142,12 +142,13 @@ def cooldown_blocks_rerun(
     force: bool,
     new_candidate: str | None,
     days: int = COOLDOWN_DAYS,
+    guidance_arm: str = "off",
 ) -> str | None:
     if force:
         return None
     if new_candidate and model_id == new_candidate:
         return None
-    stamp = last_benchmark_completed_at(db_path, model_id)
+    stamp = last_benchmark_completed_at(db_path, model_id, guidance_arm=guidance_arm)
     if not stamp:
         return None
     try:
@@ -260,13 +261,14 @@ def validate_tasks_table(reports: list[dict[str, Any]]) -> str:
 
 def format_results_table(rows: list[dict[str, Any]]) -> str:
     lines = [
-        "| model | pass | rate | median min | tokens | meter Δ / $ | by type |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| model | guidance | pass | rate | median min | tokens | meter Δ / $ | by type |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in rows:
         lines.append(
-            "| {model} | {passed}/{total} | {rate} | {med} | {tokens} | {meter} | {types} |".format(
+            "| {model} | {arm} | {passed}/{total} | {rate} | {med} | {tokens} | {meter} | {types} |".format(
                 model=row.get("model_id", ""),
+                arm=row.get("guidance_arm", "off"),
                 passed=row.get("passed", ""),
                 total=row.get("total", ""),
                 rate=row.get("pass_rate", ""),

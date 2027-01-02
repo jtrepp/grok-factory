@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from grok_factory import build_guidance
 from grok_factory import ledger as run_ledger
 from grok_factory import registry as model_registry
 from grok_factory.acceptance.registry_scratch import build_scratch_registry
@@ -295,6 +296,28 @@ def cleanup_replay_worktree(source: Path, dest: Path, branch: str) -> None:
     subprocess.run(["git", "branch", "-D", branch], cwd=str(source), capture_output=True, timeout=60)
 
 
+def brief_path_for_guidance_arm(
+    factory_root: Path,
+    task: AcceptanceTask,
+    guidance_arm: str,
+    scratch_dir: Path,
+) -> Path:
+    src = task.brief_path_for(factory_root)
+    if guidance_arm != build_guidance.GUIDANCE_ARM_ON:
+        return src
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    dest = scratch_dir / (task.id + ".md")
+    dest.write_text(build_guidance.prepend_benchmark_guidance(src.read_text(encoding="utf-8")), encoding="utf-8")
+    return dest
+
+
+def _runner_env_guidance(env: dict[str, str], guidance_arm: str) -> None:
+    if guidance_arm == build_guidance.GUIDANCE_ARM_OFF:
+        env["GROK_FACTORY_GUIDANCE_ARM"] = build_guidance.GUIDANCE_ARM_OFF
+    elif guidance_arm == build_guidance.GUIDANCE_ARM_ON:
+        env["GROK_FACTORY_GUIDANCE_ARM"] = build_guidance.GUIDANCE_ARM_ON
+
+
 def run_factory_arm(
     factory_root: Path,
     registry_path: Path,
@@ -309,8 +332,11 @@ def run_factory_arm(
     use_ledger: bool = True,
     slice_extra: str = "",
     allow_frontier: bool = False,
+    guidance_arm: str = build_guidance.GUIDANCE_ARM_OFF,
+    brief_scratch_dir: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    brief = task.brief_path_for(factory_root)
+    scratch = brief_scratch_dir or (worktree.parent / "_briefs")
+    brief = brief_path_for_guidance_arm(factory_root, task, guidance_arm, scratch)
     slice_id = (
         slice_prefix
         + task.id
@@ -355,9 +381,10 @@ def run_factory_arm(
     env = dict(os.environ)
     env["GROK_FACTORY_REGISTRY"] = str(registry_path)
     env["GROK_FACTORY_ACCEPTANCE"] = "1"
+    _runner_env_guidance(env, guidance_arm)
     env["PYTHONPATH"] = str(factory_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(cmd, cwd=str(factory_root), capture_output=True, text=True, timeout=7200, env=env)
-    meta: dict[str, Any] = {"cmd": cmd, "exit": proc.returncode}
+    meta: dict[str, Any] = {"cmd": cmd, "exit": proc.returncode, "guidance_arm": guidance_arm}
     if proc.stdout:
         try:
             meta["json"] = json.loads(proc.stdout)
@@ -414,8 +441,11 @@ def runner_command_line(
     use_ledger: bool = True,
     slice_extra: str = "",
     allow_frontier: bool = False,
+    guidance_arm: str = build_guidance.GUIDANCE_ARM_OFF,
+    brief_scratch_dir: Path | None = None,
 ) -> str:
-    brief = task.brief_path_for(factory_root)
+    scratch = brief_scratch_dir or (worktree.parent / "_briefs")
+    brief = brief_path_for_guidance_arm(factory_root, task, guidance_arm, scratch)
     slice_id = (
         slice_prefix
         + task.id
@@ -452,11 +482,13 @@ def runner_command_line(
         cmd.extend(["--effort", run.effort])
     if allow_frontier:
         cmd.append("--allow-frontier")
-    env = (
-        "GROK_FACTORY_REGISTRY="
-        + shlex.quote(str(registry_path))
-        + " GROK_FACTORY_ACCEPTANCE=1"
-    )
+    env_parts = [
+        "GROK_FACTORY_REGISTRY=" + shlex.quote(str(registry_path)),
+        "GROK_FACTORY_ACCEPTANCE=1",
+    ]
+    if guidance_arm in build_guidance.VALID_GUIDANCE_ARMS:
+        env_parts.append("GROK_FACTORY_GUIDANCE_ARM=" + shlex.quote(guidance_arm))
+    env = " ".join(env_parts)
     return env + " " + " ".join(shlex.quote(c) for c in cmd)
 
 
@@ -472,6 +504,7 @@ def execute_acceptance(
     simulate: dict[tuple[str, str, str], bool] | None = None,
     grok_bin: str = "grok",
     quiet: bool = False,
+    guidance_arm: str = build_guidance.GUIDANCE_ARM_OFF,
 ) -> int:
     tasks = list(ACCEPTANCE_TASKS)
     task_ids = [t.id for t in tasks]
@@ -481,6 +514,7 @@ def execute_acceptance(
     planner = StagedSweepPlanner(task_ids, models)
     outcomes: list[RunOutcome] = []
     registry_dir = results_dir / "scratch-registries"
+    brief_scratch = results_dir / "brief-scratch"
     comparison: list[dict[str, Any]] = []
 
     def log(msg: str) -> None:
@@ -510,7 +544,16 @@ def execute_acceptance(
             build_scratch_registry(factory_root, lane=task.lane, model_id=run.model, dest=reg)
             wt = worktrees_dir / "dry-run" / run.task_id / run.model / (run.effort or "none")
             branch = "g5-dry/" + run.task_id + "/" + uuid.uuid4().hex[:8]
-            line = runner_command_line(factory_root, reg, task, run, wt, branch)
+            line = runner_command_line(
+                factory_root,
+                reg,
+                task,
+                run,
+                wt,
+                branch,
+                guidance_arm=guidance_arm,
+                brief_scratch_dir=brief_scratch,
+            )
             passed = simulate.get(run.key, False)
             label = run_stage_label(run)
             follow = planner.mark_complete(run, passed)
@@ -529,7 +572,8 @@ def execute_acceptance(
                 )
             )
             log(
-                f"{label}: task={run.task_id} model={run.model} effort={run.effort or '(none)'} pass={passed}"
+                f"[guidance-arm={guidance_arm}] {label}: task={run.task_id} model={run.model}"
+                f" effort={run.effort or '(none)'} pass={passed}"
             )
             log("  " + line)
             if follow:
@@ -545,10 +589,19 @@ def execute_acceptance(
                 "usage_delta": 0.08,
                 "builder_sec": 120.0,
                 "review_rounds": None,
+                "guidance_arm": guidance_arm,
             })
         rec = _lane_rec()
         draft = _draft_lane_registry(rec)
-        _write_reports(results_dir, comparison, rec, dry_run=True, planner=planner, draft=draft)
+        _write_reports(
+            results_dir,
+            comparison,
+            rec,
+            dry_run=True,
+            planner=planner,
+            draft=draft,
+            guidance_arm=guidance_arm,
+        )
         _print_recommendation_tables(rec, log)
         return EXIT_OK
 
@@ -621,7 +674,16 @@ def execute_acceptance(
             planner.mark_complete(run, False)
             continue
         code, meta = run_factory_arm(
-            factory_root, reg, task, run, wt, branch, dry_run=False, db_path=db_path,
+            factory_root,
+            reg,
+            task,
+            run,
+            wt,
+            branch,
+            dry_run=False,
+            db_path=db_path,
+            guidance_arm=guidance_arm,
+            brief_scratch_dir=brief_scratch,
         )
         overlay = overlay_paths_for_scoring(task)
         score_ok, score_out = grade_task_deterministic(
@@ -685,6 +747,7 @@ def execute_acceptance(
             "review_rounds": None,
             "served_verified": served_ok,
             "permission_mode": ACCEPTANCE_PERMISSION_MODE,
+            "guidance_arm": guidance_arm,
         })
         planner.mark_complete(run, final_pass)
         cleanup_replay_worktree(task.repo, wt, branch)
@@ -692,13 +755,22 @@ def execute_acceptance(
     sweep_finished = not planner.pending() and stop_reason is None
     rec = _lane_rec()
     draft = _draft_lane_registry(rec)
-    _write_reports(results_dir, comparison, rec, dry_run=False, planner=planner, draft=draft)
+    _write_reports(
+        results_dir,
+        comparison,
+        rec,
+        dry_run=False,
+        planner=planner,
+        draft=draft,
+        guidance_arm=guidance_arm,
+    )
     _print_recommendation_tables(rec, log)
 
     if sweep_finished:
         payload = {
             "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "sweep_finished": True,
+            "guidance_arm": guidance_arm,
             "outcomes": [o.__dict__ for o in outcomes],
             "recommendations": rec,
             "draft_lanes": draft,
@@ -710,6 +782,7 @@ def execute_acceptance(
         {
             "sweep_finished": False,
             "stop_reason": stop_reason,
+            "guidance_arm": guidance_arm,
             "outcomes": [o.__dict__ for o in outcomes],
             "recommendations": rec,
         },
@@ -766,10 +839,12 @@ def _write_reports(
     dry_run: bool,
     planner: StagedSweepPlanner,
     draft: dict[str, Any] | None = None,
+    guidance_arm: str = build_guidance.GUIDANCE_ARM_OFF,
 ) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "dry_run": dry_run,
+        "guidance_arm": guidance_arm,
         "comparison": comparison,
         "recommendations": recommendations,
         "sweep_results": {f"{k[0]}|{k[1]}|{k[2]}": v for k, v in planner.results.items()},
@@ -777,14 +852,16 @@ def _write_reports(
     }
     (results_dir / "comparison.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     lines = [
-        "| task | lane | model | effort | pass | review rounds | builder sec | usage Δ | scope creep |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| guidance | task | lane | model | effort | pass | review rounds | builder sec | usage Δ | scope creep |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in comparison:
         rr = row.get("review_rounds")
         review_cell = "unknown" if rr is None else rr
         lines.append(
-            "| {task} | {lane} | {model} | {effort} | {pass} | {review_rounds} | {builder_sec} | {usage_delta} | {scope_creep_count} |".format(
+            "| {guidance_arm} | {task} | {lane} | {model} | {effort} | {pass} | {review_rounds} |"
+            " {builder_sec} | {usage_delta} | {scope_creep_count} |".format(
+                guidance_arm=row.get("guidance_arm", guidance_arm),
                 review_rounds=review_cell,
                 builder_sec=row.get("builder_sec", ""),
                 usage_delta=row.get("usage_delta", ""),
@@ -861,6 +938,8 @@ def _benchmark_planned_run_line(
     branch: str,
     *,
     allow_frontier: bool = False,
+    guidance_arm: str = build_guidance.GUIDANCE_ARM_OFF,
+    brief_scratch_dir: Path | None = None,
 ) -> str:
     planned = PlannedRun(run.task_id, run.model, run.effort)
     return runner_command_line(
@@ -874,6 +953,8 @@ def _benchmark_planned_run_line(
         use_ledger=False,
         slice_extra="-a" + str(run.attempt),
         allow_frontier=allow_frontier,
+        guidance_arm=guidance_arm,
+        brief_scratch_dir=brief_scratch_dir,
     )
 
 
@@ -890,6 +971,7 @@ def execute_workflow_benchmark(
     grok_bin: str = "grok",
     quiet: bool = False,
     db_path: Path | None = None,
+    guidance_arm: str = build_guidance.GUIDANCE_ARM_OFF,
 ) -> int:
     try:
         reg_data, reg_path = model_registry.load_valid_registry(root=factory_root)
@@ -921,13 +1003,19 @@ def execute_workflow_benchmark(
 
     db = db_path or (factory_root / ".grok-factory" / "runs.db")
     registry_dir = results_dir / "scratch-registries"
+    brief_scratch = results_dir / "brief-scratch"
     tasks = list(BENCHMARK_TASKS)
     task_ids = [t.id for t in tasks]
 
     for mid in model_list:
         cd = cooldown_days(policy)
         if msg := cooldown_blocks_rerun(
-            db, mid, force=force, new_candidate=new_candidate, days=cd,
+            db,
+            mid,
+            force=force,
+            new_candidate=new_candidate,
+            days=cd,
+            guidance_arm=guidance_arm,
         ):
             log("skip: " + msg)
             return EXIT_ALREADY_DONE
@@ -954,6 +1042,8 @@ def execute_workflow_benchmark(
             worktrees_dir / "dry-run" / run.task_id / run.model,
             "wf-bench/" + run.task_id + "/" + uuid.uuid4().hex[:8],
             allow_frontier=frontier,
+            guidance_arm=guidance_arm,
+            brief_scratch_dir=brief_scratch,
         )
 
     if dry_run:
@@ -962,6 +1052,7 @@ def execute_workflow_benchmark(
             plan_buf.append(msg)
             log(msg)
 
+        log_plan(f"guidance-arm: {guidance_arm}")
         if new_candidate:
             log_plan(f"workflow benchmark plan (candidate only): {new_candidate}")
         else:
@@ -1050,6 +1141,8 @@ def execute_workflow_benchmark(
             use_ledger=False,
             slice_extra="-a" + str(run.attempt),
             allow_frontier=frontier,
+            guidance_arm=guidance_arm,
+            brief_scratch_dir=brief_scratch,
         )
         overlay = overlay_paths_for_scoring(task)
         score_ok, _ = grade_task_deterministic(task, wt, overlay_paths=overlay)
@@ -1096,6 +1189,7 @@ def execute_workflow_benchmark(
             usage_after_pct=after,
             cost_usd=cost_usd,
             notes="build_ok=" + str(build_ok) + "; cost_source=" + cost_source,
+            guidance_arm=guidance_arm,
         )
         planner.mark_complete(run, final_pass)
         cleanup_replay_worktree(task.repo, wt, branch)
@@ -1128,6 +1222,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--grok-bin", default="grok")
     p.add_argument(
+        "--guidance-arm",
+        choices=("off", "on", "both"),
+        default="off",
+        help="benchmark guidance arm: prepend Grok 5 build guidance (off|on|both; default off)",
+    )
+    p.add_argument(
         "--workflow-benchmark",
         action="store_true",
         help="deterministic workflow benchmark (included pool models)",
@@ -1149,14 +1249,37 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _run_with_guidance_arms(
+    arms: list[str],
+    *,
+    factory_root: Path,
+    base_results_dir: Path,
+    runner: Callable[..., int],
+    **kwargs: Any,
+) -> int:
+    code = EXIT_OK
+    for arm in arms:
+        arm_dir = build_guidance.results_dir_for_guidance_arm(base_results_dir, arm)
+        arm_code = runner(factory_root=factory_root, results_dir=arm_dir, guidance_arm=arm, **kwargs)
+        if arm_code != EXIT_OK:
+            code = arm_code
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     factory_root = (args.root or find_root()).resolve()
+    try:
+        guidance_arms = build_guidance.expand_guidance_arms(args.guidance_arm)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
     if args.workflow_benchmark:
-        results_dir = (args.results_dir or (factory_root / BENCHMARK_DEFAULT_RESULTS)).resolve()
+        base_results_dir = (args.results_dir or (factory_root / BENCHMARK_DEFAULT_RESULTS)).resolve()
     else:
-        results_dir = (args.results_dir or (factory_root / DEFAULT_RESULTS)).resolve()
-    lock = AcceptanceLock(results_dir / ".acceptance.lock")
+        base_results_dir = (args.results_dir or (factory_root / DEFAULT_RESULTS)).resolve()
+    results_dir = build_guidance.results_dir_for_guidance_arm(base_results_dir, guidance_arms[0])
+    lock = AcceptanceLock(base_results_dir / ".acceptance.lock")
 
     if args.validate_tasks:
         return validate_benchmark_tasks(args.worktrees_dir, quiet=args.quiet)
@@ -1175,9 +1298,11 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
 
     if args.workflow_benchmark:
-        return execute_workflow_benchmark(
+        return _run_with_guidance_arms(
+            guidance_arms,
             factory_root=factory_root,
-            results_dir=results_dir,
+            base_results_dir=base_results_dir,
+            runner=execute_workflow_benchmark,
             worktrees_dir=args.worktrees_dir,
             dry_run=args.dry_run,
             force=args.force,
@@ -1199,21 +1324,36 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_MODEL_UNAVAILABLE
 
     if args.if_available and not args.force:
-        if load_marker(results_dir):
+        pending = [
+            arm
+            for arm in guidance_arms
+            if not load_marker(build_guidance.results_dir_for_guidance_arm(base_results_dir, arm))
+        ]
+        if not pending:
             if not args.quiet:
                 print("acceptance already completed")
             return EXIT_OK
-        partial = load_partial(results_dir)
-        if partial:
-            reason = partial.get("stop_reason") or "acceptance stopped early"
+        first_partial_arm = next(
+            (
+                arm
+                for arm in guidance_arms
+                if load_partial(build_guidance.results_dir_for_guidance_arm(base_results_dir, arm))
+            ),
+            None,
+        )
+        if first_partial_arm is not None:
+            partial = load_partial(build_guidance.results_dir_for_guidance_arm(base_results_dir, first_partial_arm))
+            reason = (partial or {}).get("stop_reason") or "acceptance stopped early"
             if not args.quiet:
                 print(f"acceptance incomplete: {reason} (use --force to rerun)")
             return EXIT_OK
 
     if not args.dry_run:
-        if not args.force and load_marker(results_dir):
-            print("acceptance already completed (use --force)", file=sys.stderr)
-            return EXIT_ALREADY_DONE
+        if len(guidance_arms) == 1:
+            arm_dir = build_guidance.results_dir_for_guidance_arm(base_results_dir, guidance_arms[0])
+            if not args.force and load_marker(arm_dir):
+                print("acceptance already completed (use --force)", file=sys.stderr)
+                return EXIT_ALREADY_DONE
         if not lock.acquire():
             print("another acceptance run holds the lock", file=sys.stderr)
             return EXIT_LOCKED
@@ -1228,18 +1368,29 @@ def main(argv: list[str] | None = None) -> int:
                 simulate_map[(parts[0], parts[1], parts[2])] = bool(val)
 
     try:
-        code = execute_acceptance(
-            factory_root=factory_root,
-            results_dir=results_dir,
-            worktrees_dir=args.worktrees_dir,
-            dry_run=args.dry_run,
-            force=args.force,
-            budget_pct=args.budget_pct,
-            candidate_replace=args.candidate or None,
-            simulate=simulate_map,
-            grok_bin=args.grok_bin,
-            quiet=args.quiet and args.if_available,
-        )
+        def _accept(**kw: Any) -> int:
+            return execute_acceptance(
+                factory_root=factory_root,
+                worktrees_dir=args.worktrees_dir,
+                dry_run=args.dry_run,
+                force=args.force,
+                budget_pct=args.budget_pct,
+                candidate_replace=args.candidate or None,
+                simulate=simulate_map,
+                grok_bin=args.grok_bin,
+                quiet=args.quiet and args.if_available,
+                **kw,
+            )
+
+        if len(guidance_arms) == 1:
+            code = _accept(results_dir=results_dir, guidance_arm=guidance_arms[0])
+        else:
+            code = _run_with_guidance_arms(
+                guidance_arms,
+                factory_root=factory_root,
+                base_results_dir=base_results_dir,
+                runner=_accept,
+            )
     finally:
         if not args.dry_run and lock._fd is not None:
             lock.release()
