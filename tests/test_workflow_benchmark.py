@@ -311,6 +311,131 @@ def test_paid_dry_run_includes_allow_frontier(tmp_path):
     assert "--allow-frontier" in proc.stdout
 
 
+def test_apply_benchmark_holdout_verdict_fail_and_pass(tmp_path):
+    db = tmp_path / "runs.db"
+    slice_fail = benchmark.benchmark_run_slice_id("gd1700", "grok-4.7", "high", 1)
+    ledger.start_run(
+        db,
+        model_id="grok-4.7",
+        effort="high",
+        lane="build-infra",
+        slice_id=slice_fail,
+    )
+    ledger.finalize_run(db, 1, status=ledger.RUN_STATUS_COMPLETED, holdout_passed=True)
+    benchmark.apply_benchmark_holdout_verdict(
+        db,
+        holdout_passed=False,
+        slice_id=slice_fail,
+    )
+    with closing(sqlite3.connect(str(db))) as conn:
+        row = conn.execute("SELECT holdout_passed FROM runs WHERE id = 1").fetchone()
+    assert row[0] == 0
+
+    slice_ok = benchmark.benchmark_run_slice_id("gd1701", "grok-4.7", "high", 1)
+    ledger.start_run(db, model_id="grok-4.7", effort="high", lane="build-infra", slice_id=slice_ok)
+    ledger.finalize_run(db, 2, status=ledger.RUN_STATUS_COMPLETED, holdout_passed=False)
+    benchmark.apply_benchmark_holdout_verdict(db, holdout_passed=True, run_id=2)
+    with closing(sqlite3.connect(str(db))) as conn:
+        row = conn.execute("SELECT holdout_passed FROM runs WHERE id = 2").fetchone()
+    assert row[0] == 1
+
+
+def test_sync_benchmark_holdouts_from_results(tmp_path):
+    db = tmp_path / "runs.db"
+    bench_slice = benchmark.benchmark_run_slice_id("gd1700", "grok-4.7", "high", 1)
+    ledger.record_run(
+        db,
+        model_id="grok-4.7",
+        effort="high",
+        holdout_passed=True,
+        lane="build-infra",
+        slice_id=bench_slice,
+    )
+    ledger.record_run(
+        db,
+        model_id="grok-4.7",
+        effort="high",
+        holdout_passed=True,
+        lane="build-infra",
+        slice_id=benchmark.benchmark_run_slice_id("gd1701", "grok-4.7", "high", 1),
+    )
+    ledger.record_run(
+        db,
+        model_id="grok-4.7",
+        holdout_passed=True,
+        lane="build",
+        slice_id="factory-real-slice",
+    )
+    unmatched_slice = benchmark.benchmark_run_slice_id("gd1702", "grok-4.7", "high", 1)
+    ledger.record_run(
+        db,
+        model_id="grok-4.7",
+        effort="high",
+        holdout_passed=True,
+        lane="build-infra",
+        slice_id=unmatched_slice,
+    )
+    ledger.record_benchmark_result(
+        db,
+        model_id="grok-4.7",
+        effort="high",
+        task_id="gd1700",
+        task_type="build-infra",
+        attempt=1,
+        passed=False,
+    )
+    ledger.record_benchmark_result(
+        db,
+        model_id="grok-4.7",
+        effort="high",
+        task_id="gd1701",
+        task_type="build-infra",
+        attempt=1,
+        passed=True,
+    )
+    n = benchmark.sync_benchmark_holdouts_from_results(db)
+    assert n == 1
+    with closing(sqlite3.connect(str(db))) as conn:
+        rows = {
+            r[0]: r[1]
+            for r in conn.execute(
+                "SELECT slice_id, holdout_passed FROM runs ORDER BY id",
+            ).fetchall()
+        }
+    assert rows[bench_slice] == 0
+    assert rows[benchmark.benchmark_run_slice_id("gd1701", "grok-4.7", "high", 1)] == 1
+    assert rows["factory-real-slice"] == 1
+    assert rows[unmatched_slice] == 1
+    assert benchmark.sync_benchmark_holdouts_from_results(db) == 0
+
+
+def test_cli_sync_benchmark_holdouts(tmp_path):
+    db = tmp_path / "runs.db"
+    bench_slice = benchmark.benchmark_run_slice_id("t1", "composer-2.5", "", 1)
+    ledger.record_run(
+        db,
+        model_id="composer-2.5",
+        effort="",
+        holdout_passed=True,
+        slice_id=bench_slice,
+    )
+    ledger.record_benchmark_result(
+        db,
+        model_id="composer-2.5",
+        effort="",
+        task_id="t1",
+        task_type="build-infra",
+        attempt=1,
+        passed=False,
+    )
+    proc = _cli("--sync-benchmark-holdouts", "--benchmark-db", str(db), "--root", str(ROOT))
+    assert proc.returncode == 0
+    assert "1 workflow-benchmark" in proc.stdout
+    proc2 = _cli("--sync-benchmark-holdouts", "--benchmark-db", str(db), "--root", str(ROOT))
+    assert proc2.returncode == 0
+    assert "0 workflow-benchmark" in proc2.stdout
+
+
 def test_paid_dry_run_plans_single_model(tmp_path):
     proc = _cli(
         "--workflow-benchmark",

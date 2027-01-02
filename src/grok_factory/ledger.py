@@ -411,6 +411,28 @@ class RunSession:
             return {"recorded": False, "db": str(self.path), "error": msg, "start_error": self.start_error}
 
 
+def find_run_id_by_slice_id(path: Path, slice_id: str) -> int | None:
+    """Latest runs row for a ledger slice name, or None."""
+    if not slice_id:
+        return None
+    with closing(connect(Path(path))) as conn:
+        row = conn.execute(
+            "SELECT id FROM runs WHERE slice_id = ? ORDER BY id DESC LIMIT 1",
+            (str(slice_id),),
+        ).fetchone()
+    return int(row["id"]) if row is not None else None
+
+
+def set_run_holdout_passed(path: Path, run_id: int, holdout_passed: bool) -> bool:
+    """Set holdout_passed on one row. Returns False when no row matches."""
+    if run_id < 1:
+        return False
+    val = 1 if holdout_passed else 0
+    with closing(connect(Path(path))) as conn, conn:
+        cur = conn.execute("UPDATE runs SET holdout_passed = ? WHERE id = ?", (val, run_id))
+        return cur.rowcount > 0
+
+
 def read_run_row(path: Path, run_id: int) -> dict[str, Any] | None:
     """Read-only fetch of one ledger row (acceptance harness metrics)."""
     if run_id < 1:

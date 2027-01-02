@@ -456,6 +456,9 @@ python3 scripts/grok5_acceptance.py --validate-tasks
 # Results table from ledger
 python3 scripts/grok5_acceptance.py --benchmark-table --benchmark-db .grok-factory/runs.db
 
+# Align runs.holdout_passed with graded benchmark_results (idempotent backfill)
+python3 scripts/grok5_acceptance.py --sync-benchmark-holdouts --benchmark-db .grok-factory/runs.db
+
 # Included pool run (weekly meter; refuses paid models)
 python3 scripts/grok5_acceptance.py --workflow-benchmark --force
 

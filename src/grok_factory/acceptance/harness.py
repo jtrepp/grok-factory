@@ -34,7 +34,10 @@ from grok_factory.acceptance.benchmark import (
     plan_lines,
     paid_benchmark_allow_frontier,
     resolve_benchmark_models,
+    apply_benchmark_holdout_verdict,
+    benchmark_run_slice_id,
     resolve_run_cost_usd,
+    sync_benchmark_holdouts_from_results,
     validate_tasks_table,
 )
 from grok_factory.acceptance.scoring import (
@@ -337,6 +340,7 @@ def run_factory_arm(
         BUILDER_TEST_CMD,
         "--permission-mode",
         ACCEPTANCE_PERMISSION_MODE,
+        "--json",
     ]
     if use_ledger:
         cmd.append("--ledger")
@@ -346,7 +350,7 @@ def run_factory_arm(
         cmd.append("--allow-frontier")
     if dry_run:
         cmd.append("--dry-run")
-    if db_path and use_ledger:
+    if db_path is not None:
         cmd.extend(["--db", str(db_path)])
     env = dict(os.environ)
     env["GROK_FACTORY_REGISTRY"] = str(registry_path)
@@ -1041,7 +1045,7 @@ def execute_workflow_benchmark(
             wt,
             branch,
             dry_run=False,
-            db_path=None,
+            db_path=db,
             slice_prefix=BENCHMARK_SLICE_PREFIX,
             use_ledger=False,
             slice_extra="-a" + str(run.attempt),
@@ -1053,6 +1057,15 @@ def execute_workflow_benchmark(
         build_ok = code == 0
         final_pass = replay_test_verdict(score_ok=score_ok)
         run_json = meta.get("json") or {}
+        ledger_slice = benchmark_run_slice_id(task.id, run.model, run.effort, run.attempt)
+        ledger_meta = run_json.get("ledger") if isinstance(run_json.get("ledger"), dict) else {}
+        ledger_run_id = ledger_meta.get("id") if isinstance(ledger_meta.get("id"), int) else None
+        apply_benchmark_holdout_verdict(
+            db,
+            holdout_passed=final_pass,
+            run_id=ledger_run_id,
+            slice_id=ledger_slice,
+        )
         session_id = parse_session_id_from_run_log(run_json)
         if not session_id:
             session_id = find_newest_session(sessions_root, cwd=wt, model=run.model)
@@ -1128,6 +1141,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="model id exempt from the 30-day benchmark cooldown",
     )
     p.add_argument("--benchmark-db", type=Path, default=None, help="ledger DB for benchmark rows")
+    p.add_argument(
+        "--sync-benchmark-holdouts",
+        action="store_true",
+        help="set runs.holdout_passed from benchmark_results for workflow-benchmark slices",
+    )
     return p
 
 
@@ -1146,6 +1164,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.benchmark_table:
         db = args.benchmark_db or run_ledger.db_path(args.benchmark_db, factory_root)
         return print_benchmark_table(Path(db))
+
+    if args.sync_benchmark_holdouts:
+        if args.benchmark_db is None:
+            print("--sync-benchmark-holdouts requires --benchmark-db PATH", file=sys.stderr)
+            return EXIT_USAGE
+        db = Path(args.benchmark_db)
+        n = sync_benchmark_holdouts_from_results(db)
+        print(f"synced holdout_passed on {n} workflow-benchmark run(s) in {db}")
+        return EXIT_OK
 
     if args.workflow_benchmark:
         return execute_workflow_benchmark(

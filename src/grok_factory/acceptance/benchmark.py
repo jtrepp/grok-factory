@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -342,6 +344,105 @@ def plan_lines(
     return out
 
 
+def benchmark_run_slice_id(task_id: str, model: str, effort: str, attempt: int) -> str:
+    """Ledger slice id for one workflow-benchmark factory arm."""
+    return (
+        BENCHMARK_SLICE_PREFIX
+        + task_id
+        + "-"
+        + model.replace(".", "-")
+        + (("-" + effort) if effort else "")
+        + "-a"
+        + str(attempt)
+    )
+
+
+def parse_benchmark_run_slice(
+    slice_id: str,
+    *,
+    model_id: str,
+    effort: str,
+) -> tuple[str, int] | None:
+    """When slice_id is a workflow-benchmark slice for model_id/effort, return (task_id, attempt)."""
+    if not slice_id.startswith(BENCHMARK_SLICE_PREFIX):
+        return None
+    match = re.search(r"-a(\d+)$", slice_id)
+    if not match:
+        return None
+    attempt = int(match.group(1))
+    tail = (
+        "-"
+        + model_id.replace(".", "-")
+        + (("-" + effort) if effort else "")
+        + "-a"
+        + str(attempt)
+    )
+    body = slice_id[len(BENCHMARK_SLICE_PREFIX) :]
+    if not body.endswith(tail):
+        return None
+    task_id = body[: -len(tail)]
+    if not task_id:
+        return None
+    return task_id, attempt
+
+
+def apply_benchmark_holdout_verdict(
+    db_path: Path,
+    *,
+    holdout_passed: bool,
+    run_id: int | None = None,
+    slice_id: str | None = None,
+) -> bool:
+    """After hidden-holdout grading, align runs.holdout_passed with the benchmark verdict."""
+    path = Path(db_path)
+    resolved_id = run_id
+    if resolved_id is None and slice_id:
+        resolved_id = run_ledger.find_run_id_by_slice_id(path, slice_id)
+    if resolved_id is None:
+        return False
+    return run_ledger.set_run_holdout_passed(path, resolved_id, holdout_passed)
+
+
+def sync_benchmark_holdouts_from_results(db_path: Path) -> int:
+    """Backfill runs.holdout_passed from benchmark_results for matched workflow-benchmark rows."""
+    path = Path(db_path)
+    changed = 0
+    prefix_like = BENCHMARK_SLICE_PREFIX + "%"
+    with closing(run_ledger.connect(path)) as conn:
+        run_rows = conn.execute(
+            "SELECT id, slice_id, model_id, effort, holdout_passed FROM runs"
+            " WHERE slice_id LIKE ?",
+            (prefix_like,),
+        ).fetchall()
+        for row in run_rows:
+            parsed = parse_benchmark_run_slice(
+                str(row["slice_id"]),
+                model_id=str(row["model_id"]),
+                effort=str(row["effort"] or ""),
+            )
+            if parsed is None:
+                continue
+            task_id, attempt = parsed
+            br = conn.execute(
+                "SELECT passed FROM benchmark_results"
+                " WHERE model_id = ? AND effort = ? AND task_id = ? AND attempt = ?",
+                (row["model_id"], row["effort"] or "", task_id, attempt),
+            ).fetchone()
+            if br is None:
+                continue
+            want = int(br["passed"])
+            if int(row["holdout_passed"]) == want:
+                continue
+            cur = conn.execute(
+                "UPDATE runs SET holdout_passed = ? WHERE id = ?",
+                (want, row["id"]),
+            )
+            if cur.rowcount:
+                changed += 1
+        conn.commit()
+    return changed
+
+
 def load_policy_from_registry_path(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -357,13 +458,17 @@ __all__ = [
     "PAID_COST_CAP_USD",
     "BenchmarkRun",
     "WorkflowBenchmarkPlanner",
+    "apply_benchmark_holdout_verdict",
+    "benchmark_run_slice_id",
     "cooldown_blocks_rerun",
     "effort_for_model",
     "format_results_table",
     "included_models",
     "model_is_paid",
+    "parse_benchmark_run_slice",
     "plan_lines",
     "real_run_override_active",
+    "sync_benchmark_holdouts_from_results",
     "validate_tasks_table",
     "BUILDER_TEST_CMD",
     "ACCEPTANCE_PERMISSION_MODE",
