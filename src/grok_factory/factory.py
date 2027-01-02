@@ -285,14 +285,17 @@ def estimated_cost(root: Path, model: str) -> float:
 # --- run ----------------------------------------------------------------------
 
 def builder_prompt(spec_rel: str, sl: dict[str, Any]) -> str:
+    from grok_factory import build_guidance
+
     suite = sl["suite"] or "default"
     target = (" Build it in " + sl["pilot"] + ".") if sl["pilot"] else ""
-    return (
+    core = (
         "Build slice " + sl["id"] + " (" + sl["title"] + ") from " + spec_rel + "." + target + " "
         "Never edit holdouts/ or any MANIFEST.sha256. Use synthetic data only. "
         "Do not commit to main, push, or merge. "
         "Finish by running: python3 -m grok_factory.verify --suite " + suite + " --mode full"
     )
+    return build_guidance.apply_build_guidance(core, arm=build_guidance.resolve_guidance_arm())
 
 
 def write_log(log: dict[str, Any], runs_dir: Path) -> Path:
@@ -376,6 +379,8 @@ def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None =
     session: ledger.RunSession | None = None
     if ledger.ledger_enabled(record):
         session = ledger.RunSession(ledger_path)
+        from grok_factory import build_guidance as _bg
+
         session.start(
             spec_name=Path(spec["path"]).stem,
             slice_id=sl["id"],
@@ -387,6 +392,7 @@ def run_slice(spec_path: Path, slice_id: str, dry_run: bool, root: Path | None =
             recorded_at_utc=started_wall,
             estimated_cost_usd=estimated_cost(root, route["model"]),
             notes="factory spec run",
+            guidance_arm=_bg.ledger_guidance_arm(_bg.resolve_guidance_arm()),
         )
 
     res = _run(build_cmd, cwd=worktree, timeout=3600)

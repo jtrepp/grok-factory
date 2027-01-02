@@ -386,6 +386,60 @@ python3 -m grok_factory.verify --suite <suite> --write-manifest
 Each scenario has `id`, `invariant`, `slice`, `existing()` and
 `pilot(engine)`. See `holdouts/expense-tracker/scenarios.py`.
 
+## Standard Grok Build brief (Grok 5 guidance)
+
+Factory spec runs (`builder_prompt` in `src/grok_factory/factory.py`) and
+external runs (`python3 -m grok_factory run --repo … --brief …`) prepend the
+standard Grok 5 build guidance unless the brief already contains it. Single
+source of truth: `src/grok_factory/templates/grok-build-brief.md` (the two
+poteto paragraphs, verbatim). A separate scope sentence in the composed prompt
+states that the guidance applies only to the **code being built**, not to
+grok-factory safety caps (usage pacer, the $25 third-party spend cap, merge
+gate).
+
+Grok 5 acceptance and workflow benchmarks default to **not** injecting this
+guidance (legacy comparisons stay valid). Use `--guidance-arm` on
+`scripts/grok5_acceptance.py` to compare arms:
+
+| `--guidance-arm` | Behavior |
+| --- | --- |
+| `off` (default) | Task briefs unchanged; runner sets `GROK_FACTORY_GUIDANCE_ARM=off` so default guidance is not added. |
+| `on` | Prepends the two template paragraphs to each task brief; results under `<results-dir>/guidance-on/`. |
+| `both` | Runs `off` then `on` sequentially (separate staged-effort sweeps, reports, and ledger `guidance_arm` rows). |
+
+Rerun guards apply per arm: a completed arm is skipped unless `--force`.
+`--guidance-arm both` after only `off` finished runs just the `on` arm; if both
+arms already completed, the harness exits **4** (`already completed`). Dry runs
+always print every selected arm.
+
+`--budget-pct` caps meter usage for the whole harness invocation. A single
+`off` or `on` run uses the full cap. With `--guidance-arm both`, both arms share
+one meter baseline and the same cap (not two independent budgets). Separate CLI
+invocations each get their own budget.
+
+Example dry-run sweeps (no models):
+
+```bash
+python3 scripts/grok5_acceptance.py --dry-run --guidance-arm off
+python3 scripts/grok5_acceptance.py --dry-run --guidance-arm on \
+  --simulate tests/fixtures/grok5_sweep_simulate.json
+python3 scripts/grok5_acceptance.py --dry-run --guidance-arm both \
+  --simulate tests/fixtures/grok5_sweep_simulate.json
+python3 scripts/grok5_acceptance.py --workflow-benchmark --dry-run --guidance-arm both
+```
+
+Live Grok 5 acceptance (requires `grok-5-beta` on `grok models`):
+
+```bash
+python3 scripts/grok5_acceptance.py --guidance-arm off
+python3 scripts/grok5_acceptance.py --guidance-arm on
+python3 scripts/grok5_acceptance.py --guidance-arm both
+```
+
+Ledger and `benchmark_results` rows include `guidance_arm` (`off` for historical
+rows after migration, `on` for the guidance benchmark arm, `standard` for normal
+factory builds that receive the default template).
+
 ## Grok 5 acceptance (day-one)
 
 `grok-5-beta` is registered in `config/model_registry.json` with

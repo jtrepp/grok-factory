@@ -25,7 +25,7 @@ from typing import Any
 
 from grok_factory.paths import factory_main_root, find_root
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 HEARTBEAT_INTERVAL_SEC = 60
 
 RUN_STATUS_RUNNING = "running"
@@ -54,6 +54,10 @@ MIGRATION_V3_COLUMNS: tuple[tuple[str, str], ...] = (
     ("runner_pid", "INTEGER"),
 )
 
+MIGRATION_V5_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("guidance_arm", "TEXT NOT NULL DEFAULT 'off'"),
+)
+
 BENCHMARK_SCHEMA = """
 CREATE TABLE IF NOT EXISTS benchmark_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,7 +76,8 @@ CREATE TABLE IF NOT EXISTS benchmark_results (
     usage_before_pct REAL,
     usage_after_pct REAL,
     cost_usd REAL NOT NULL DEFAULT 0.0,
-    notes TEXT NOT NULL DEFAULT ''
+    notes TEXT NOT NULL DEFAULT '',
+    guidance_arm TEXT NOT NULL DEFAULT 'off'
 );
 CREATE INDEX IF NOT EXISTS benchmark_model_recorded ON benchmark_results (model_id, recorded_at_utc);
 CREATE INDEX IF NOT EXISTS benchmark_task_type ON benchmark_results (task_type);
@@ -108,7 +113,8 @@ CREATE TABLE IF NOT EXISTS runs (
     retro_path TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '',
     heartbeat_at_utc TEXT,
-    runner_pid INTEGER
+    runner_pid INTEGER,
+    guidance_arm TEXT NOT NULL DEFAULT 'off'
 );
 CREATE INDEX IF NOT EXISTS runs_model_lane ON runs (model_id, lane);
 """
@@ -139,6 +145,12 @@ def _table_columns(conn: sqlite3.Connection) -> set[str]:
     return {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
 
 
+def _benchmark_columns(conn: sqlite3.Connection) -> set[str]:
+    if not _benchmark_table_exists(conn):
+        return set()
+    return {row[1] for row in conn.execute("PRAGMA table_info(benchmark_results)")}
+
+
 def _benchmark_table_exists(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='benchmark_results'",
@@ -147,13 +159,17 @@ def _benchmark_table_exists(conn: sqlite3.Connection) -> bool:
 
 
 def migrate_schema(conn: sqlite3.Connection) -> None:
-    """Add v2/v3 columns to an existing database without altering existing values."""
+    """Add v2/v3/v5 columns to an existing database without altering existing values."""
     existing = _table_columns(conn)
-    for name, typedef in MIGRATION_V2_COLUMNS + MIGRATION_V3_COLUMNS:
+    for name, typedef in MIGRATION_V2_COLUMNS + MIGRATION_V3_COLUMNS + MIGRATION_V5_COLUMNS:
         if name not in existing:
             conn.execute("ALTER TABLE runs ADD COLUMN " + name + " " + typedef)
     if not _benchmark_table_exists(conn):
         conn.executescript(BENCHMARK_SCHEMA)
+    bench_cols = _benchmark_columns(conn)
+    for name, typedef in MIGRATION_V5_COLUMNS:
+        if bench_cols and name not in bench_cols:
+            conn.execute("ALTER TABLE benchmark_results ADD COLUMN " + name + " " + typedef)
     conn.execute("PRAGMA user_version = " + str(SCHEMA_VERSION))
 
 
@@ -198,6 +214,7 @@ def record_run(
     notes: str = "",
     recorded_at_utc: str | None = None,
     status: str = "",
+    guidance_arm: str = "off",
 ) -> int:
     if not model_id:
         raise ValueError("model_id is required")
@@ -213,13 +230,13 @@ def record_run(
             " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
             " estimated_cost_usd, notes, repo, started_at_utc, ended_at_utc, builder_sec,"
             " usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path,"
-            " status, heartbeat_at_utc, runner_pid)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+            " status, heartbeat_at_utc, runner_pid, guidance_arm)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
             (stamp, spec_name, str(slice_id), lane, size, model_id, effort, 1 if holdout_passed else 0,
              int(scenarios_passed), int(scenarios_total), int(retries), duration_sec,
              float(estimated_cost_usd or 0.0), notes, repo, started_at_utc, ended_at_utc, bsec,
              usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path,
-             status or (RUN_STATUS_COMPLETED if ended_at_utc else "")),
+             status or (RUN_STATUS_COMPLETED if ended_at_utc else ""), guidance_arm or "off"),
         )
         return int(cur.lastrowid)
 
@@ -249,6 +266,7 @@ def start_run(
     recorded_at_utc: str | None = None,
     heartbeat_at_utc: str | None = None,
     runner_pid: int | None = None,
+    guidance_arm: str = "off",
 ) -> int:
     """Insert an in-flight run row (status running)."""
     if not model_id:
@@ -263,14 +281,14 @@ def start_run(
             " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
             " estimated_cost_usd, notes, repo, started_at_utc, ended_at_utc, builder_sec,"
             " usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path,"
-            " status, heartbeat_at_utc, runner_pid)"
+            " status, heartbeat_at_utc, runner_pid, guidance_arm)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL,"
-            " ?, NULL, ?, '', '', '', '', ?, ?, ?)",
+            " ?, NULL, ?, '', '', '', '', ?, ?, ?, ?)",
             (recorded, spec_name, str(slice_id), lane, size, model_id, effort,
              int(scenarios_passed), int(scenarios_total), int(retries),
              float(estimated_cost_usd or 0.0), notes, repo, stamp,
              usage_before_pct, tests_before,
-             RUN_STATUS_RUNNING, heartbeat, int(pid)),
+             RUN_STATUS_RUNNING, heartbeat, int(pid), guidance_arm or "off"),
         )
         return int(cur.lastrowid)
 
@@ -298,14 +316,15 @@ def record_refused(path: Path, **fields: Any) -> int:
     fields.setdefault("recorded_at_utc", stamp)
     fields.setdefault("duration_sec", 0.0)
     fields.setdefault("builder_sec", 0.0)
+    fields.setdefault("guidance_arm", "off")
     with closing(connect(Path(path))) as conn, conn:
         cur = conn.execute(
             "INSERT INTO runs (recorded_at_utc, spec_name, slice_id, lane, size, model_id, effort,"
             " holdout_passed, scenarios_passed, scenarios_total, retries, duration_sec,"
             " estimated_cost_usd, notes, repo, started_at_utc, ended_at_utc, builder_sec,"
             " usage_before_pct, usage_after_pct, tests_before, tests_after, pr_url, merge_sha, retro_path,"
-            " status, heartbeat_at_utc, runner_pid)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " status, heartbeat_at_utc, runner_pid, guidance_arm)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 fields.get("recorded_at_utc", stamp),
                 fields.get("spec_name", ""),
@@ -334,6 +353,7 @@ def record_refused(path: Path, **fields: Any) -> int:
                 RUN_STATUS_REFUSED,
                 fields.get("heartbeat_at_utc"),
                 fields.get("runner_pid"),
+                fields.get("guidance_arm", "off"),
             ),
         )
         return int(cur.lastrowid)
@@ -506,6 +526,7 @@ def record_benchmark_result(
     cost_usd: float = 0.0,
     notes: str = "",
     recorded_at_utc: str | None = None,
+    guidance_arm: str = "off",
 ) -> int:
     if not model_id or not task_id:
         raise ValueError("model_id and task_id are required")
@@ -517,8 +538,8 @@ def record_benchmark_result(
             "INSERT INTO benchmark_results "
             "(recorded_at_utc, model_id, effort, task_id, task_type, attempt, passed,"
             " input_tokens, output_tokens, reasoning_tokens, total_tokens, builder_min,"
-            " usage_before_pct, usage_after_pct, cost_usd, notes)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " usage_before_pct, usage_after_pct, cost_usd, notes, guidance_arm)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 stamp,
                 model_id,
@@ -536,12 +557,13 @@ def record_benchmark_result(
                 usage_after_pct,
                 float(cost_usd or 0.0),
                 notes,
+                guidance_arm or "off",
             ),
         )
         return int(cur.lastrowid)
 
 
-def benchmark_last_completed_at(path: Path, model_id: str) -> str | None:
+def benchmark_last_completed_at(path: Path, model_id: str, *, guidance_arm: str = "off") -> str | None:
     path = Path(path)
     if str(path) != ":memory:" and not path.is_file():
         return None
@@ -549,8 +571,9 @@ def benchmark_last_completed_at(path: Path, model_id: str) -> str | None:
         if not _benchmark_table_exists(conn):
             return None
         row = conn.execute(
-            "SELECT MAX(recorded_at_utc) AS last FROM benchmark_results WHERE model_id = ?",
-            (model_id,),
+            "SELECT MAX(recorded_at_utc) AS last FROM benchmark_results"
+            " WHERE model_id = ? AND guidance_arm = ?",
+            (model_id, guidance_arm or "off"),
         ).fetchone()
     if row is None or row["last"] is None:
         return None
@@ -598,15 +621,16 @@ def benchmark_summary_by_model(path: Path) -> list[dict[str, Any]]:
     with closing(connect(path)) as conn:
         if not _benchmark_table_exists(conn):
             return []
-        models = [
-            r[0]
+        keys = [
+            (r[0], r[1])
             for r in conn.execute(
-                "SELECT DISTINCT model_id FROM benchmark_results ORDER BY model_id",
+                "SELECT DISTINCT model_id, guidance_arm FROM benchmark_results"
+                " ORDER BY model_id, guidance_arm",
             ).fetchall()
         ]
     summaries: list[dict[str, Any]] = []
-    for mid in models:
-        rows = benchmark_results_rows(path, model_id=mid)
+    for mid, arm in keys:
+        rows = [r for r in benchmark_results_rows(path, model_id=mid) if r.get("guidance_arm", "off") == arm]
         task_best: dict[str, bool] = {}
         task_type_map: dict[str, str] = {}
         times: list[float] = []
@@ -644,6 +668,7 @@ def benchmark_summary_by_model(path: Path) -> list[dict[str, Any]]:
         type_bits = [f"{tt}:{sum(1 for v in vals if v)}/{len(vals)}" for tt, vals in sorted(by_type.items())]
         summaries.append({
             "model_id": mid,
+            "guidance_arm": arm,
             "passed": passed_n,
             "total": total_n,
             "pass_rate": format(100.0 * passed_n / total_n, ".1f") + "%" if total_n else "-",

@@ -519,7 +519,16 @@ def run_external_repo(
     if not brief.is_file():
         return {"error": "brief not found: " + str(brief)}, EXIT_USAGE
 
-    prompt = brief.read_text(encoding="utf-8").strip()
+    from grok_factory import build_guidance
+
+    raw_brief = brief.read_text(encoding="utf-8")
+    if not raw_brief.strip():
+        return {"error": "brief is empty: " + str(brief)}, EXIT_USAGE
+    try:
+        guidance_arm = build_guidance.resolve_guidance_arm()
+    except ValueError as exc:
+        return {"error": str(exc)}, EXIT_USAGE
+    prompt = build_guidance.apply_build_guidance(raw_brief, arm=guidance_arm).strip()
     if not prompt:
         return {"error": "brief is empty: " + str(brief)}, EXIT_USAGE
 
@@ -553,6 +562,7 @@ def run_external_repo(
         permission_mode=permission,
     )
 
+    ledger_guidance_arm = build_guidance.ledger_guidance_arm(guidance_arm)
     out: dict[str, Any] = {
         "dry_run": dry_run,
         "repo": str(repo),
@@ -567,6 +577,7 @@ def run_external_repo(
         "permission_mode": permission,
         "pacer": pacer,
         "pacer_message": pacer_msg,
+        "guidance_arm": ledger_guidance_arm,
     }
 
     if dry_run:
@@ -617,6 +628,7 @@ def run_external_repo(
         "notes": "external repo run on branch " + branch,
         "started_at_utc": started_wall,
         "recorded_at_utc": started_wall,
+        "guidance_arm": ledger_guidance_arm,
     }
     run_id = session.start(**ledger_start)
     ledger_out: dict[str, Any] = {"db": str(ledger_path)}

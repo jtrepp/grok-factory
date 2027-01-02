@@ -128,7 +128,7 @@ def test_schema_version_four(tmp_path):
     ledger.connect(db)
     with closing(sqlite3.connect(str(db))) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-    assert version == ledger.SCHEMA_VERSION == 4
+    assert version == ledger.SCHEMA_VERSION == 5
 
 
 def test_dry_run_workflow_benchmark_plan(tmp_path):
